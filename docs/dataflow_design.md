@@ -198,6 +198,25 @@ For a convolution, one output pixel is one `linear` beat, so the frame rate is
 `Ho·Wo / (beats per clock of the slowest stage) / f_clk`.  Folding the `linear`
 of a conv layer trades multipliers against frame rate in exactly that ratio.
 
+### Plans
+
+`digitalify.plan(model, device, fps)` (`digitalify/planner.py`) turns a
+throughput target into per-stage knobs: `fold`, `pipeline` and `thresholds`
+for `linear`, `pipeline` for `pool`.  The steady-state cost of a stage is
+`max(in beats, out beats)` clocks per tensor, times `(out/PE)·(in/SIMD)` for a
+folded `linear`; the slowest stage sets the frame rate.  With a budget of
+`f_clk / fps` clocks, each `linear` takes the smallest `PE·SIMD` (then the
+smallest `PE`) that fits.  When a stage that cannot fold (`pad`, a fixed knob)
+exceeds the budget, the budget becomes that stage's cost, so the others do
+not spend multipliers on throughput the network cannot reach.
+
+The device profile (`digitalify/device.py`) supplies the DSP multiplier width
+(`mult:K` depth) and the nominal clock; resources are recorded for the cost
+model that will be calibrated against synthesis.  A plan is a plain JSON /
+YAML file: the generator validates it against the network (stage names,
+types, divisibility) and recomputes the estimates, so a hand-edited plan is
+safe to build.
+
 ## 5. Bit-exactness and verification
 
 * **Reference model** (`digitalify.testing.reference`): operates on
@@ -232,6 +251,7 @@ digitalify/
 │   ├── linear.py             fully parallel + folded MVAU
 │   ├── window.py             pad, swg, pool, global_pool, flatten
 │   └── elementwise.py        relu, lut, requant
+├── device.py, planner.py     device profiles; per-stage knobs from a target
 ├── backend/vhdl/generator    top level wires valid/ready/data between stages
 └── testing/                  reference model, streaming testbench, CNN builder
 ```
@@ -242,7 +262,9 @@ digitalify/
 * AXI4-Stream / Avalon-ST top-level wrappers.
 * Block-RAM line buffers with synchronous read, for large images (the first
   version uses distributed RAM with asynchronous read).
-* Automatic folding for a target throughput or resource budget.
+* Resource budget as a planning objective (needs the LUT / FF / DSP / BRAM
+  cost model calibrated on a benchmark of networks); timing-driven choice of
+  pipeline registers.
 * Bias adder into the DSP input: when a requantisation product follows the
   `acc` register directly (no ReLU), synthesis absorbs that register into the
   DSP and the last tree level plus the bias becomes the critical path (5 ns on

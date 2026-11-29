@@ -99,18 +99,27 @@ class LinearOperator(VHDLOperator):
     def _extra_product_registers(self, node: IRNode) -> int:
         """Product registers beyond the first ("mult:K"); requantisation only.
         Automatic depth (``pipeline=True``): 3 registers when acc · MULT does
-        not fit one 25 x 18 DSP multiplier, so synthesis can pipeline the DSP
-        cascade (MREG / PREG of each block), else 1."""
+        not fit one DSP multiplier of the device (25 x 18 on 7-series), so
+        synthesis can pipeline the DSP cascade (MREG / PREG of each block),
+        else 1."""
         rq = node.attrs.get("requant")
         if "mult" not in self.pipeline or rq is None:
             return 0
         depth = self.pipeline.mult_depth
         if depth is None:
-            aw = node.attrs["acc_dtype"].bits
-            mb = max(int(m).bit_length() for m in rq["multiplier"]) + 1
-            one_dsp = (aw <= 25 and mb <= 18) or (aw <= 18 and mb <= 25)
-            depth = 1 if one_dsp else 3
+            depth = self.auto_mult_depth(node, self.device)
         return depth - 1
+
+    @staticmethod
+    def auto_mult_depth(node: IRNode, device) -> int:
+        """Registers for the requantisation product acc · MULT: 1 when it fits
+        one DSP multiplier of *device*, 3 when it spans several blocks."""
+        rq = node.attrs.get("requant")
+        if rq is None:
+            return 1
+        aw = node.attrs["acc_dtype"].bits
+        mb = max(int(m).bit_length() for m in rq["multiplier"]) + 1
+        return 1 if device.fits_one_dsp(aw, mb) else 3
 
     def describe(self, node: IRNode) -> str:
         out_f, in_f = node.attrs["weight"].shape

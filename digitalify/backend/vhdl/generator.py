@@ -23,6 +23,12 @@ pipeline
 folding
     ``{node_name: (PE, SIMD)}``: fold those linear stages into matrix-vector
     units with PE x SIMD multipliers (see ``docs/dataflow_design.md``).
+device
+    Device profile (``digitalify.device``): the DSP width decides the
+    automatic number of product registers.
+plan
+    A ``digitalify.planner.Plan``: per-stage folding and pipeline (replaces
+    ``pipeline``, ``folding`` and ``device``).
 """
 
 from __future__ import annotations
@@ -37,9 +43,16 @@ from digitalify.operators.registry import OPERATOR_REGISTRY
 class VHDLGenerator:
     """Converts an ``IRGraph`` into synthesisable VHDL-2008 source files."""
 
-    def __init__(self, pipeline=None, folding=None):
+    def __init__(self, pipeline=None, folding=None, device=None, plan=None):
+        from digitalify.device import get_device
+        from digitalify.planner import load_plan
+        self.plan = load_plan(plan) if plan is not None else None
+        if self.plan is not None and (pipeline or folding or device):
+            raise ValueError("Give either a plan or pipeline / folding / device, not both "
+                             "(edit the plan's knobs instead).")
         self.pipeline = normalize_pipeline(pipeline)
         self.folding = dict(folding or {})
+        self.device = self.plan.device if self.plan is not None else get_device(device)
 
     def generate(self, ir: IRGraph) -> dict[str, str]:
         """
@@ -51,6 +64,8 @@ class VHDLGenerator:
         """
         if not ir.nodes:
             raise VHDLGenerationError("IRGraph is empty — nothing to generate.")
+        if self.plan is not None:
+            self.plan.check(ir)
         unknown = set(self.folding) - {n.name for n in ir.nodes if n.op_type == "linear"}
         if unknown:
             raise ValueError(f"folding names {sorted(unknown)}, which are not linear stages of "
@@ -79,7 +94,16 @@ class VHDLGenerator:
         cls = OPERATOR_REGISTRY.get(node.op_type)
         if cls is None:
             raise UnsupportedOperatorError(op_type=node.op_type, node_name=node.name)
-        return cls(self.pipeline, self.folding.get(node.name))
+        if self.plan is not None:
+            return cls(self.plan.pipeline_of(node.name), self.plan.fold_of(node.name), self.device)
+        return cls(self.pipeline, self.folding.get(node.name), self.device)
+
+    def _plan_line(self) -> str:
+        obj = self.plan.objective
+        target = f"target {obj['fps']:,.0f} inferences/s" if obj.get("fps") else "maximum throughput"
+        est = self.plan.estimate
+        got = f"; estimate {est['fps']:,.0f} inferences/s" if est else ""
+        return f"{self.device.name}, {target} at {obj['clock_mhz']:g} MHz{got}"
 
     def _top_level(self, ir: IRGraph, handlers: dict[str, VHDLOperator]) -> str:
         in_bits = ir.in_features * ir.input_dtype.bits
@@ -93,6 +117,7 @@ class VHDLGenerator:
             f"-- Output: stream {ir.output_stream} (H, W, C) of {ir.output_dtype}\n"
             "-- Handshake: a beat moves when valid and ready are both '1' (AXI4-Stream rules)\n"
             + (f"-- Pipeline: {self.pipeline.describe()}\n" if self.pipeline else "")
+            + (f"-- Plan: {self._plan_line()}\n" if self.plan is not None else "")
             + "-- Stages:\n"
             + "".join(f"--   {n.name:<14} {n.op_type:<11} {handlers[n.name].describe(n)}\n"
                       for n in ir.nodes)

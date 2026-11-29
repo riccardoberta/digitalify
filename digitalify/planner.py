@@ -1,0 +1,456 @@
+"""
+Build plans: the hardware knobs of every stage, chosen from an objective.
+
+A :class:`Plan` says, for each stage of a network, how it is built:
+
+``linear`` stages
+    ``fold``       — ``[PE, SIMD]``: multipliers per clock; ``[out, in]`` is
+                     fully parallel (see ``docs/dataflow_design.md``).
+    ``pipeline``   — extra registers inside the stage (``"products"``,
+                     ``"tree"`` / ``"tree:K"``, ``"acc"``, ``"mult"`` /
+                     ``"mult:K"``, ``"round"``; see
+                     ``digitalify.operators.base.PIPELINE_STAGES``).
+    ``thresholds`` — requantisation as threshold comparisons (True) or as a
+                     fixed-point multiplier (False).
+``pool`` stages
+    ``pipeline``   — ``["pool"]`` registers halfway through the window tree.
+
+:func:`make_plan` fills the knobs from a device profile and an objective; the
+user may edit any of them (in Python or in the saved JSON / YAML file) and
+build with the result.  Re-planning with ``keep=<edited plan>`` keeps every
+knob the user changed and re-balances the others around it.
+
+Estimates are exact for throughput (steady-state clocks per inference, from
+the folding) and latency (clocks, without stalls); resource estimates beyond
+the multiplier count need the cost model that will come with the benchmark
+calibration.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass, field
+
+from digitalify.device import DEVICES, Device, get_device
+from digitalify.ir.graph import IRGraph
+from digitalify.operators.base import normalize_pipeline
+
+PLAN_VERSION = 1
+
+#: Knobs per stage type, and the pipeline stages each type accepts.
+KNOBS = {"linear": ("fold", "pipeline", "thresholds"), "pool": ("pipeline",)}
+STAGES_OF = {"linear": ("products", "tree", "acc", "mult", "round"), "pool": ("pool",)}
+
+
+@dataclass
+class Plan:
+    """
+    Attributes
+    ----------
+    model : str
+        Name of the network (IR graph) the plan was made for.
+    device : Device
+    objective : dict
+        ``{"fps": target inferences per second or None, "clock_mhz": clock}``.
+    nodes : dict[str, dict]
+        ``{stage_name: {"op": ..., <knobs>..., "estimate": {...}}}`` for every
+        stage with knobs (``linear``, ``pool``).
+    estimate : dict
+        Whole-network figures: ``clocks_per_inference``, ``fps``,
+        ``bottleneck``, ``latency_clocks``, ``multipliers``.
+    notes : list[str]
+        Warnings from planning or checking (unreachable target, ...).
+    """
+
+    model: str
+    device: Device
+    objective: dict
+    nodes: dict = field(default_factory=dict)
+    estimate: dict = field(default_factory=dict)
+    notes: list = field(default_factory=list)
+
+    # ---- knob access ------------------------------------------------------
+
+    def fold_of(self, name: str) -> tuple[int, int] | None:
+        fold = self.nodes.get(name, {}).get("fold")
+        return tuple(int(v) for v in fold) if fold is not None else None
+
+    def pipeline_of(self, name: str):
+        return normalize_pipeline(list(self.nodes.get(name, {}).get("pipeline", [])))
+
+    def thresholds_map(self) -> dict:
+        """``{linear_stage: bool}`` for :func:`digitalify.from_qonnx`."""
+        return {n: bool(k["thresholds"]) for n, k in self.nodes.items() if "thresholds" in k}
+
+    def knobs(self, name: str) -> dict:
+        """The knobs of one stage (without its estimate)."""
+        return {k: v for k, v in self.nodes[name].items() if k in KNOBS.get(self.nodes[name]["op"], ())}
+
+    # ---- checking ----------------------------------------------------------
+
+    def check(self, ir: IRGraph) -> Plan:
+        """Validate the plan against *ir* and refresh the estimates.
+
+        Raises ``ValueError`` when the plan does not belong to this network
+        (stage names or types differ), a knob is malformed, or a fold does not
+        divide the layer.  Returns ``self``."""
+        planned = {n.name: n for n in ir.nodes if n.op_type in KNOBS}
+        stale = sorted(set(self.nodes) ^ set(planned))
+        if stale:
+            raise ValueError(f"The plan does not match network '{ir.name}': stages {stale} are only in "
+                             f"one of the two (plan made for '{self.model}'?).  Re-plan the model.")
+        for name, node in planned.items():
+            knobs = self.nodes[name]
+            if knobs.get("op") != node.op_type:
+                raise ValueError(f"Plan stage '{name}' is a {knobs.get('op')!r}, the network has a "
+                                 f"{node.op_type!r}.")
+            _validate_knobs(name, node, knobs)
+            if node.op_type == "linear":
+                has = node.attrs.get("thresholds") is not None
+                if bool(knobs["thresholds"]) != has:
+                    raise ValueError(
+                        f"Stage '{name}': the plan asks for thresholds={knobs['thresholds']} but the "
+                        f"imported network has {'thresholds' if has else 'a multiplier'} there"
+                        + (" (thresholds need a requantised output of at most 8 bits)."
+                           if knobs["thresholds"] else "; import it with this plan's thresholds."))
+        self.notes = [n for n in self.notes if not n.startswith("target")]
+        _estimate(ir, self)
+        return self
+
+    # ---- reporting -----------------------------------------------------------
+
+    def summary(self) -> str:
+        fps, clock = self.objective.get("fps"), self.objective["clock_mhz"]
+        target = f"target {fps:,.0f} inferences/s" if fps else "target: maximum throughput"
+        lines = [f"Plan for '{self.model}' on {self.device}", f"{target}, clock {clock:g} MHz", ""]
+        rows = [("stage", "fold (PE, SIMD)", "mults", "clocks/inf", "latency", "pipeline")]
+        for name, k in self.nodes.items():
+            est = k.get("estimate", {})
+            if k["op"] == "linear":
+                pe, simd = k["fold"]
+                fold = "parallel" if est.get("parallel") else f"{pe} x {simd}"
+                fold += ", thresholds" if k["thresholds"] else ""
+            else:
+                fold = "-"
+            rows.append((name, fold, f"{est.get('multipliers', '-')}",
+                         f"{est.get('clocks_per_inference', 0):,}", f"{est.get('latency', '')}",
+                         ", ".join(k.get("pipeline", [])) or "-"))
+        widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
+        lines += ["  ".join(c.ljust(w) for c, w in zip(r, widths)).rstrip() for r in rows]
+        e = self.estimate
+        if e:
+            lines += ["", f"Estimate: {e['clocks_per_inference']:,} clocks per inference "
+                          f"(bottleneck {e['bottleneck']}) -> {e['fps']:,.0f} inferences/s at {clock:g} MHz; "
+                          f"latency {e['latency_clocks']:,} clocks; {e['multipliers']:,} multipliers "
+                          f"in linear stages"]
+        lines += [f"Note: {n}" for n in self.notes]
+        return "\n".join(lines)
+
+    # ---- files ----------------------------------------------------------------
+
+    def to_dict(self) -> dict:
+        known = DEVICES.get(self.device.name)
+        return {
+            "digitalify_plan": PLAN_VERSION,
+            "model": self.model,
+            "device": self.device.name if known == self.device else self.device.to_dict(),
+            "objective": dict(self.objective),
+            "nodes": {n: dict(k) for n, k in self.nodes.items()},
+            "estimate": dict(self.estimate),
+            "notes": list(self.notes),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> Plan:
+        if data.get("digitalify_plan") != PLAN_VERSION:
+            raise ValueError(f"Not a digitalify plan (version {PLAN_VERSION}): "
+                             f"'digitalify_plan' is {data.get('digitalify_plan')!r}.")
+        objective = dict(data.get("objective") or {})
+        device = get_device(data.get("device"))
+        objective.setdefault("fps", None)
+        objective.setdefault("clock_mhz", device.clock_mhz)
+        nodes = {}
+        for name, knobs in (data.get("nodes") or {}).items():
+            op = knobs.get("op")
+            if op not in KNOBS:
+                raise ValueError(f"Plan stage '{name}': unknown op {op!r} (stages with knobs: {sorted(KNOBS)}).")
+            extra = set(knobs) - set(KNOBS[op]) - {"op", "estimate"}
+            if extra:
+                raise ValueError(f"Plan stage '{name}' ({op}): unknown knob(s) {sorted(extra)}; "
+                                 f"valid: {list(KNOBS[op])}.")
+            nodes[name] = dict(knobs)
+        return cls(str(data.get("model", "")), device, objective, nodes,
+                   dict(data.get("estimate") or {}), list(data.get("notes") or []))
+
+    def save(self, path) -> None:
+        """Write the plan as JSON, or YAML for a ``.yaml`` / ``.yml`` path."""
+        data = self.to_dict()
+        with open(path, "w", encoding="utf-8") as fh:
+            if _is_yaml(path):
+                fh.write(_yaml().safe_dump(data, sort_keys=False, default_flow_style=None))
+            else:
+                fh.write(_compact_json(data) + "\n")
+
+    @classmethod
+    def load(cls, path) -> Plan:
+        with open(path, encoding="utf-8") as fh:
+            data = _yaml().safe_load(fh) if _is_yaml(path) else json.load(fh)
+        return cls.from_dict(data)
+
+
+# ---------------------------------------------------------------------------
+# Planning
+# ---------------------------------------------------------------------------
+
+def make_plan(model, device=None, fps: float | None = None, clock_mhz: float | None = None,
+              keep=None, fixed: dict | None = None, name: str | None = None) -> Plan:
+    """
+    Choose the knobs of every stage of *model* for *device*.
+
+    Parameters
+    ----------
+    model : path | onnx.ModelProto | ModelWrapper
+        The QONNX network (an ``IRGraph`` is accepted when no ``thresholds``
+        knob is fixed, since that choice is made at import).
+    device : str | Device, optional
+        Part, board or family (see :func:`digitalify.get_device`); default
+        ``xc7a200t``.
+    fps : float, optional
+        Target inferences per second.  Each linear stage is folded to the
+        fewest multipliers that keep up with it, balanced to the slowest
+        stage when the target cannot be met.  ``None``: maximum throughput
+        (every linear stage fully parallel).
+    clock_mhz : float, optional
+        Clock the throughput is computed at; default: the device's nominal
+        clock (200 MHz on 7-series, 300 on UltraScale(+), 350 on Versal).
+    keep : Plan | path, optional
+        A plan the user edited: every knob that differs from what the planner
+        suggests for that plan's own device and objective is kept fixed.
+    fixed : dict, optional
+        ``{stage_name: {knob: value}}`` knobs to keep as given.
+
+    Pipeline registers are chosen per stage: every register the stage can
+    use, with as many product registers as the device's DSP width needs.
+    Threshold requantisation follows the ``"auto"`` rule of
+    :func:`digitalify.from_qonnx`.
+    """
+    from digitalify.frontend.qonnx_importer import from_qonnx
+
+    dev = get_device(device)
+    clock = float(clock_mhz) if clock_mhz else dev.clock_mhz
+    if fps is not None and fps <= 0:
+        raise ValueError(f"fps must be positive, got {fps}.")
+    if clock <= 0:
+        raise ValueError(f"clock_mhz must be positive, got {clock_mhz}.")
+
+    fixed = {n: dict(k) for n, k in (fixed or {}).items()}
+    if keep is not None:
+        for n, k in edits(model, keep, name=name).items():
+            fixed.setdefault(n, {}).update(k)
+
+    thr = {n: k["thresholds"] for n, k in fixed.items() if "thresholds" in k}
+    if isinstance(model, IRGraph):
+        if thr:
+            raise ValueError("Fixing 'thresholds' needs the QONNX model, not an imported IRGraph.")
+        ir = model
+    else:
+        ir = from_qonnx(model, name=name, thresholds=thr or "auto")
+
+    plan = Plan(ir.name, dev, {"fps": float(fps) if fps else None, "clock_mhz": clock})
+    for node in ir.nodes:
+        if node.op_type not in KNOBS:
+            continue
+        knobs = {"op": node.op_type}
+        if node.op_type == "linear":
+            out_f, in_f = (int(d) for d in node.attrs["weight"].shape)
+            knobs["fold"] = [out_f, in_f]
+            knobs["pipeline"] = _linear_pipeline(node, dev)
+            knobs["thresholds"] = node.attrs.get("thresholds") is not None
+        else:
+            knobs["pipeline"] = ["pool"] if node.attrs["window"] >= 3 else []
+        for k, v in fixed.get(node.name, {}).items():
+            if k not in KNOBS[node.op_type]:
+                raise ValueError(f"Stage '{node.name}' ({node.op_type}) has no knob '{k}'; "
+                                 f"valid: {list(KNOBS[node.op_type])}.")
+            knobs[k] = list(v) if isinstance(v, (tuple, list)) else v
+        _validate_knobs(node.name, node, knobs)
+        plan.nodes[node.name] = knobs
+    unknown = sorted(set(fixed) - set(plan.nodes))
+    if unknown:
+        raise ValueError(f"Fixed knobs for {unknown}, which are not stages with knobs of '{ir.name}' "
+                         f"({list(plan.nodes)}).")
+
+    _fold_for_throughput(ir, plan, {n for n, k in fixed.items() if "fold" in k})
+    _estimate(ir, plan)
+    return plan
+
+
+def edits(model, plan, name: str | None = None) -> dict:
+    """Knobs of *plan* (a :class:`Plan` or a path) that differ from what the
+    planner suggests for the plan's own device and objective: the user's
+    changes, ``{stage_name: {knob: value}}``."""
+    plan = plan if isinstance(plan, Plan) else Plan.load(plan)
+    obj = plan.objective
+    base = make_plan(model, plan.device, obj.get("fps"), obj.get("clock_mhz"), name=name)
+    thr = {n: {"thresholds": k["thresholds"]} for n, k in plan.nodes.items()
+           if n in base.nodes and "thresholds" in k and k["thresholds"] != base.nodes[n].get("thresholds")}
+    if thr:     # the thresholds choice changes the stage, so compare the rest against that
+        base = make_plan(model, plan.device, obj.get("fps"), obj.get("clock_mhz"), fixed=thr, name=name)
+    out = {n: dict(k) for n, k in thr.items()}
+    for n, knobs in plan.nodes.items():
+        if n not in base.nodes:
+            continue
+        for k in KNOBS.get(knobs.get("op"), ()):
+            if k in knobs and k != "thresholds" and _norm(knobs[k]) != _norm(base.nodes[n].get(k)):
+                out.setdefault(n, {})[k] = knobs[k]
+    return out
+
+
+def _norm(v):
+    return list(v) if isinstance(v, (tuple, list)) else v
+
+
+def _linear_pipeline(node, dev: Device) -> list[str]:
+    from digitalify.operators.linear import LinearOperator
+    rq = node.attrs.get("requant") is not None
+    thr = node.attrs.get("thresholds") is not None
+    stages = ["products", "tree", "acc"]
+    if rq:
+        depth = LinearOperator.auto_mult_depth(node, dev)
+        stages += ["mult" if depth == 1 else f"mult:{depth}", "round"]
+    elif thr:
+        stages.append("mult")
+    return stages
+
+
+def _validate_knobs(name: str, node, knobs: dict) -> None:
+    op = node.op_type
+    try:
+        p = normalize_pipeline(list(knobs.get("pipeline", [])))
+    except (ValueError, TypeError) as exc:
+        raise ValueError(f"Stage '{name}': bad pipeline {knobs.get('pipeline')!r}: {exc}") from None
+    wrong = sorted(set(p.stages) - set(STAGES_OF[op]))
+    if wrong:
+        raise ValueError(f"Stage '{name}' ({op}) cannot use pipeline stage(s) {wrong}; "
+                         f"valid: {list(STAGES_OF[op])}.")
+    if op == "linear":
+        fold = knobs.get("fold")
+        if not (isinstance(fold, (list, tuple)) and len(fold) == 2 and all(isinstance(v, int) for v in fold)):
+            raise ValueError(f"Stage '{name}': fold must be [PE, SIMD], got {fold!r}.")
+        out_f, in_f = node.attrs["weight"].shape
+        pe, simd = fold
+        if pe < 1 or out_f % pe or simd < 1 or in_f % simd:
+            raise ValueError(f"Stage '{name}': fold (PE={pe}, SIMD={simd}) must divide "
+                             f"(out_features={out_f}, in_features={in_f}).")
+        if knobs.get("thresholds") not in (True, False):
+            raise ValueError(f"Stage '{name}': thresholds must be true or false, "
+                             f"got {knobs.get('thresholds')!r}.")
+
+
+def _divisors(n: int) -> list[int]:
+    return [d for d in range(1, n + 1) if n % d == 0]
+
+
+def _stage_clocks(node, fold=None) -> int:
+    """Steady-state clocks per inference of one stage: one beat per clock,
+    ``(out/PE)·(in/SIMD)`` clocks per beat for a folded linear stage."""
+    beats = max(node.in_pixels, node.out_pixels)
+    if node.op_type == "linear" and fold is not None:
+        out_f, in_f = node.attrs["weight"].shape
+        beats *= (out_f // fold[0]) * (in_f // fold[1])
+    return int(beats)
+
+
+def _fold_for_throughput(ir: IRGraph, plan: Plan, fixed_fold: set) -> None:
+    fps = plan.objective["fps"]
+    if fps is None:
+        return
+    budget = int(plan.objective["clock_mhz"] * 1e6 // fps)
+    floor = max(_stage_clocks(n, plan.fold_of(n.name) if n.name in fixed_fold else None)
+                for n in ir.nodes)
+    if floor > budget:
+        slow = max(ir.nodes, key=lambda n: _stage_clocks(n, plan.fold_of(n.name)
+                                                          if n.name in fixed_fold else None))
+        plan.notes.append(f"target {fps:,.0f}/s not reachable at {plan.objective['clock_mhz']:g} MHz: "
+                          f"'{slow.name}' needs {floor:,} clocks per inference (budget {budget:,}); "
+                          f"the other stages are balanced to it.")
+        budget = floor
+    for node in ir.nodes:
+        if node.op_type != "linear" or node.name in fixed_fold:
+            continue
+        out_f, in_f = (int(d) for d in node.attrs["weight"].shape)
+        per_beat = budget // max(node.in_pixels, node.out_pixels)
+        best = (out_f, in_f)
+        for pe in _divisors(out_f):
+            for simd in _divisors(in_f):
+                if (out_f // pe) * (in_f // simd) > per_beat:
+                    continue
+                # fewest multipliers; then fewer PEs (one requantiser per PE)
+                if (pe * simd, pe) < (best[0] * best[1], best[0]):
+                    best = (pe, simd)
+        plan.nodes[node.name]["fold"] = list(best)
+
+
+def _estimate(ir: IRGraph, plan: Plan) -> None:
+    from digitalify.operators.registry import OPERATOR_REGISTRY
+
+    clock = plan.objective["clock_mhz"]
+    worst, latency, mults = None, 0, 0
+    for node in ir.nodes:
+        fold = plan.fold_of(node.name)
+        clocks = _stage_clocks(node, fold)
+        handler = OPERATOR_REGISTRY[node.op_type](plan.pipeline_of(node.name), fold, plan.device)
+        lat = handler.node_latency(node) + 1                # core + skid buffer
+        latency += lat
+        if worst is None or clocks > worst[1]:
+            worst = (node.name, clocks)
+        if node.name in plan.nodes:
+            est = {"clocks_per_inference": clocks, "latency": lat}
+            if node.op_type == "linear":
+                out_f, in_f = (int(d) for d in node.attrs["weight"].shape)
+                est["multipliers"] = fold[0] * fold[1]
+                est["parallel"] = tuple(fold) == (out_f, in_f)
+                mults += est["multipliers"]
+            plan.nodes[node.name]["estimate"] = est
+    fps = clock * 1e6 / worst[1]
+    plan.estimate = {"clocks_per_inference": worst[1], "fps": round(fps, 1), "bottleneck": worst[0],
+                     "latency_clocks": latency, "multipliers": mults}
+    target = plan.objective.get("fps")
+    if target and fps < target * (1 - 1e-9) and not any(n.startswith("target") for n in plan.notes):
+        plan.notes.append(f"target {target:,.0f}/s missed: {fps:,.0f}/s with these knobs "
+                          f"(bottleneck '{worst[0]}').")
+
+
+# ---------------------------------------------------------------------------
+# File helpers
+# ---------------------------------------------------------------------------
+
+def _is_yaml(path) -> bool:
+    return os.fspath(path).lower().endswith((".yaml", ".yml"))
+
+
+def _yaml():
+    try:
+        import yaml
+    except ImportError:
+        raise ImportError("YAML plans need PyYAML (pip install pyyaml); or use a .json path.") from None
+    return yaml
+
+
+def _compact_json(data, indent: int = 0) -> str:
+    """JSON with one line per stage knob: short lists stay on one line."""
+    pad = "  " * (indent + 1)
+    if isinstance(data, dict) and data:
+        items = [f"{pad}{json.dumps(k)}: {_compact_json(v, indent + 1)}" for k, v in data.items()]
+        return "{\n" + ",\n".join(items) + "\n" + "  " * indent + "}"
+    return json.dumps(data)
+
+
+def load_plan(plan) -> Plan:
+    """A :class:`Plan`, a path to a saved plan, or a plan dict → :class:`Plan`."""
+    if isinstance(plan, Plan):
+        return plan
+    if isinstance(plan, dict):
+        return Plan.from_dict(plan)
+    return Plan.load(plan)

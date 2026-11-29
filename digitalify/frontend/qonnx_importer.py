@@ -337,9 +337,13 @@ class _Builder:
 
     def __init__(self, mw, ir: IRGraph, max_mult_bits: int, max_bias_frac_bits: int,
                  thresholds="auto"):
-        if thresholds not in ("auto", True, False):
-            raise ValueError(f"thresholds must be 'auto', True or False, got {thresholds!r}")
-        self.thresholds = thresholds
+        per_node = thresholds if isinstance(thresholds, dict) else {}
+        for v in per_node.values() if isinstance(thresholds, dict) else [thresholds]:
+            if v not in ("auto", True, False):
+                raise ValueError(f"thresholds must be 'auto', True or False (or a dict of them per "
+                                 f"linear stage), got {v!r}")
+        self.thresholds = "auto" if isinstance(thresholds, dict) else thresholds
+        self.thresholds_of = dict(per_node)
         self.mw = mw
         self.ir = ir
         self.max_mult_bits = max_mult_bits
@@ -609,7 +613,8 @@ class _Builder:
             hi = qp.qmax
             out_scale = s_y.astype(np.float64)
             cur = nxt.output[0]
-            if self._use_thresholds(qp, requant["exact"] and bias_exact):
+            if self._use_thresholds(qp, requant["exact"] and bias_exact,
+                                    f"linear_{self.counters.get('linear', 0)}"):
                 s_los = np.minimum(t_lo, t_hi).sum(axis=1)
                 s_his = np.maximum(t_lo, t_hi).sum(axis=1)
                 thr, base = self._thresholds(unit, b, [to_fraction(v) for v in s_y],
@@ -652,10 +657,11 @@ class _Builder:
         return _Tensor(cur, self.shape_of(cur), out_stream, x.spatial or out_hw != (1, 1),
                        out_dtype, lo, hi, out_scale, src)
 
-    def _use_thresholds(self, qp: _QuantParams, exact: bool) -> bool:
-        if self.thresholds is False or qp.bits > MAX_THRESHOLD_BITS:
+    def _use_thresholds(self, qp: _QuantParams, exact: bool, stage: str) -> bool:
+        choice = self.thresholds_of.get(stage, self.thresholds)
+        if choice is False or qp.bits > MAX_THRESHOLD_BITS:
             return False
-        if self.thresholds is True:
+        if choice is True:
             return True
         return not exact and qp.bits <= AUTO_THRESHOLD_BITS
 
@@ -996,7 +1002,9 @@ def from_qonnx(
         BatchNorm included).  ``"auto"`` (default) uses them when the
         multiplier form would be approximate and the output has at most
         ``AUTO_THRESHOLD_BITS`` (4) bits; ``True`` whenever the output has at
-        most ``MAX_THRESHOLD_BITS`` (8) bits; ``False`` never.
+        most ``MAX_THRESHOLD_BITS`` (8) bits; ``False`` never.  A dict
+        ``{linear_stage_name: "auto" | bool}`` chooses per stage (missing
+        stages: ``"auto"``); this is how a :class:`~digitalify.Plan` sets it.
 
     Raises
     ------

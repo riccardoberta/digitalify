@@ -12,7 +12,9 @@ setup(
         "numpy>=1.24",
         "onnx>=1.15",
         "qonnx>=1.0",
+        "pyyaml>=6",
     ],
+    entry_points={"console_scripts": ["digitalify = digitalify.__main__:main"]},
     extras_require={
         "dev": ["pytest>=8", "jupyter", "matplotlib"],
         "examples": ["torch", "brevitas", "onnxoptimizer"],

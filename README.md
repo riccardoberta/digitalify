@@ -105,6 +105,51 @@ print(digitalify.simulate(model).summary())
 # [PASSED]  16 passed, 0 failed, 1752 cycles (first output after 368)
 ```
 
+### From a target: plans
+
+Instead of choosing folding and pipelining by hand, give a device and a throughput target. `digitalify.plan` chooses the knobs of every stage, and you can edit any of them before building:
+
+```python
+p = digitalify.plan(model, device="kv260", fps=20_000)   # part, board or family
+print(p.summary())
+# stage     fold (PE, SIMD)     mults  clocks/inf  latency  pipeline        (MNIST CNN)
+# linear_0  4 x 1, thresholds   4      12,168      25       products, tree, acc, mult
+# pool_0    -                   -      169         3        pool
+# linear_1  1 x 12, thresholds  12     11,616      106      products, tree, acc, mult
+# pool_1    -                   -      25          3        pool
+# linear_2  1 x 1               1      4,000       4010     products, tree, acc, mult:3, round
+# Estimate: 12,168 clocks per inference (bottleneck linear_0) -> 24,655 inferences/s at 300 MHz; ...
+p.save("plan.json")                                       # or .yaml; edit it if you like
+files = digitalify.convert(model, plan="plan.json", output_dir="vhdl_out/")
+```
+
+or from the command line:
+
+```bash
+digitalify plan  model.onnx --device kv260 --fps 20000 -o plan.json
+digitalify build model.onnx --plan plan.json -o vhdl_out/
+digitalify plan  model.onnx --device kv260 --fps 40000 --keep plan.json -o plan2.json
+digitalify devices
+```
+
+What the plan holds:
+
+| Stage | Knob | Meaning |
+|---|---|---|
+| `linear` | `fold: [PE, SIMD]` | multipliers per clock; `[out, in]` is fully parallel |
+| `linear` | `pipeline` | registers inside the stage (see [Pipelining](#pipelining)) |
+| `linear` | `thresholds` | requantise with threshold comparisons (`true`) or a multiplier (`false`) |
+| `pool` | `pipeline` | `["pool"]`: a register halfway through the window tree |
+
+How the planner chooses them:
+
+* **Folding.** Each linear stage gets the fewest multipliers that keep up with `fps` at the clock (by default, the device's nominal clock: 200 MHz on 7-series, 300 on UltraScale(+), 350 on Versal). Ties go to fewer PEs. Without `fps`, every stage is fully parallel. If a stage cannot keep up (a padding stage, or a knob you fixed), the plan says so, and the other stages are balanced to that bottleneck instead of wasting multipliers.
+* **Pipelining.** Every register the stage can use, plus as many product registers as the device's DSP multiplier needs: 25 × 18 on 7-series, 27 × 18 on UltraScale(+), 27 × 24 on Versal.
+* **Thresholds.** The `"auto"` rule of `from_qonnx`.
+* **Your edits.** `keep=` (`--keep`) takes an edited plan. Every knob that differs from what the planner suggests for that plan's own device and target stays fixed, and the rest are re-planned. `fixed={"linear_1": {"fold": (2, 40)}}` does the same from Python.
+
+The estimates are exact for throughput (clocks per inference in steady state) and latency (clocks without stalls). The resource figure is the multiplier count; a calibrated LUT / FF / DSP / BRAM model is the next step. A plan built for another network, or with a fold that does not divide its layer, is rejected with a message.
+
 No model at hand? `digitalify.testing` builds QONNX models with plain `onnx.helper`:
 
 ```python
@@ -322,7 +367,10 @@ The design is self-contained: no external memory, DMA or boot sequence, and the 
 
 ```
 digitalify/
-├── __init__.py               # convert(), simulate(), verify()
+├── __init__.py               # convert(), simulate(), verify(), plan()
+├── __main__.py               # command line: plan, build, devices
+├── device.py                 # device profiles (DSP width, resources, nominal clock), boards
+├── planner.py                # Plan: per-stage knobs from a target, JSON / YAML, user edits
 ├── exceptions.py             # UnsupportedOperatorError, QONNXImportError, VHDLGenerationError
 ├── quant.py                  # rounding modes, fixed-point requant multipliers
 ├── verify.py                 # integer model vs QONNX execution

@@ -17,6 +17,7 @@ Quick start
 from __future__ import annotations
 
 from digitalify.backend.vhdl.generator import VHDLGenerator
+from digitalify.device import Device, get_device, list_devices
 from digitalify.exceptions import (
     QONNXImportError,
     UnsupportedOperatorError,
@@ -24,11 +25,22 @@ from digitalify.exceptions import (
 )
 from digitalify.frontend.qonnx_importer import from_qonnx, load_qonnx
 from digitalify.ir import IntType, IRGraph, IRNode
+from digitalify.planner import Plan, load_plan
+from digitalify.planner import make_plan as plan
 from digitalify.verify import VerificationResult, verify
 
 
+def _import(model, name, plan):
+    """IRGraph of *model*, imported with the plan's thresholds choices."""
+    if isinstance(model, IRGraph):
+        return model
+    if plan is None:
+        return from_qonnx(model, name=name)
+    return from_qonnx(model, name=name, thresholds=load_plan(plan).thresholds_map())
+
+
 def convert(model, output_dir: str | None = None, name: str | None = None,
-            pipeline=None, folding=None) -> dict[str, str]:
+            pipeline=None, folding=None, plan=None, device=None) -> dict[str, str]:
     """
     High-level entry point: QONNX → IR → VHDL.
 
@@ -56,14 +68,23 @@ def convert(model, output_dir: str | None = None, name: str | None = None,
         instead of fully in parallel.  Stage names are in ``ir.summary()``.
         ``pipeline`` applies to folded stages too (``"products"`` also
         registers the weight-ROM output).
+    plan : Plan | path, optional
+        Per-stage knobs from :func:`plan` (or a plan file saved from it,
+        possibly edited): folding, pipeline and thresholds of every stage.
+        Excludes ``pipeline``, ``folding`` and ``device``.
+    device : str | Device, optional
+        Target device (part, board or family, see :func:`get_device`); it
+        sets how many registers ``pipeline=True`` puts on wide products.
+        Default ``xc7a200t``.
 
     Returns
     -------
     dict[str, str]
         ``{filename: vhdl_source}``; the top level is ``<name>_top.vhd``.
     """
-    ir = model if isinstance(model, IRGraph) else from_qonnx(model, name=name)
-    files = VHDLGenerator(pipeline, folding).generate(ir)
+    plan = load_plan(plan) if plan is not None else None
+    ir = _import(model, name, plan)
+    files = VHDLGenerator(pipeline, folding, device, plan).generate(ir)
 
     if output_dir is not None:
         import os
@@ -87,14 +108,16 @@ def simulate(
     folding=None,
     backpressure: bool = True,
     inputs=None,
+    plan=None,
+    device=None,
 ):
     """
     QONNX → VHDL → self-checking testbench → GHDL simulation.
 
     The testbench compares the VHDL against the bit-exact integer reference
     model; use :func:`verify` to compare that reference with the original
-    QONNX model.  ``pipeline`` and ``folding`` have the same meaning as in
-    :func:`convert`.  With ``backpressure`` (default) the testbench throttles
+    QONNX model.  ``pipeline``, ``folding``, ``plan`` and ``device`` have the
+    same meaning as in :func:`convert`.  With ``backpressure`` (default) the testbench throttles
     ``in_valid`` and ``out_ready`` pseudo-randomly; with False the reported
     cycle count measures full throughput.  ``inputs`` (integer, stream
     order, e.g. ``ir.quantize_input(images)``) replaces the generated test
@@ -114,8 +137,9 @@ def simulate(
     from digitalify.testing.ghdl_runner import run_ghdl
     from digitalify.testing.tb_generator import generate_testbench
 
-    ir = model if isinstance(model, IRGraph) else from_qonnx(model, name=name)
-    vhdl_files = VHDLGenerator(pipeline, folding).generate(ir)
+    plan = load_plan(plan) if plan is not None else None
+    ir = _import(model, name, plan)
+    vhdl_files = VHDLGenerator(pipeline, folding, device, plan).generate(ir)
     tb_filename, tb_source = generate_testbench(ir, n_vectors=n_vectors, seed=seed,
                                                 backpressure=backpressure, inputs=inputs)
 
@@ -133,6 +157,12 @@ def simulate(
 
 __all__ = [
     "convert",
+    "plan",
+    "Plan",
+    "load_plan",
+    "Device",
+    "get_device",
+    "list_devices",
     "simulate",
     "verify",
     "from_qonnx",
