@@ -168,6 +168,23 @@ class UtilizationReport(BaseModel):
     bram_pct:     float | None = None
 
 
+class InstanceUtilization(BaseModel):
+    """One row of ``report_utilization -hierarchical`` (depth 0: the top)."""
+    instance:     str
+    module:       str | None = None
+    depth:        int = 0
+    luts:         int | None = None
+    logic_luts:   int | None = None
+    lut_ram:      int | None = None
+    srls:         int | None = None
+    flip_flops:   int | None = None
+    ramb36:       int | None = None
+    ramb18:       int | None = None
+    brams:        float | None = None   # RAMB36 + RAMB18 / 2
+    urams:        int | None = None
+    dsps:         int | None = None
+
+
 class TimingReport(BaseModel):
     wns_ns:       float | None = None   # Worst Negative Slack
     tns_ns:       float | None = None   # Total Negative Slack
@@ -192,6 +209,8 @@ class SynthesisResult(BaseModel):
     utilization:  UtilizationReport | None = None
     timing:       TimingReport      | None = None
     power:        PowerReport       | None = None
+    hierarchy:    list[InstanceUtilization] | None = Field(
+        default=None, description="Utilisation of the top and of each instance it contains")
     log_tail:     str | None = None    # last N lines of the Vivado log
     error:        str | None = None
 

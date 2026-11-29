@@ -1,0 +1,439 @@
+"""
+Resource model: LUT, FF, DSP and BRAM of every stage, before synthesis.
+
+Each stage is described by a few structural quantities computed from the IR
+and the plan's knobs (:func:`stage_features`): bits of constant products and
+adder-tree terms, variable multipliers, weight-ROM size, line buffers,
+registered bits of every pipeline register, ...  LUTs and FFs are a linear
+combination of them, with coefficients fitted on Vivado's per-stage
+utilisation of real syntheses (:mod:`digitalify.calibration`, :func:`fit`);
+DSPs and block RAMs follow the inference rules observed in those syntheses:
+
+* a product of two variables goes to DSP blocks when the product of the
+  operand widths exceeds ``dsp_min_product`` (constant products, as in fully
+  parallel stages, stay in LUTs); blocks per product from the unsigned
+  operand widths and the device's DSP multiplier;
+* a line buffer of at least ``bram_min_bits`` goes to block RAM (with
+  several line buffers, only the one read through the window register
+  does; the others are LUTRAM); weight ROMs stay in LUTs.
+
+>>> from digitalify.cost import estimate_resources
+>>> est = estimate_resources(ir, plan)
+>>> est["total"]          # {"luts": ..., "ffs": ..., "dsps": ..., "brams": ...}
+
+One model per device family is shipped in ``digitalify/cost_models``; a
+family without its own calibration uses the closest one (LUT6 fabric in all
+of them) and says so in ``model.source``.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+
+from digitalify.device import Device, get_device
+
+RESOURCES = ("luts", "ffs", "dsps", "brams")
+MODELS_DIR = Path(__file__).resolve().parent / "cost_models"
+
+#: RAMB18 aspect ratios (depth, width); a RAMB36 is two of them.
+_RAMB18 = ((16384, 1), (8192, 2), (4096, 4), (2048, 9), (1024, 18), (512, 36))
+
+
+# ---------------------------------------------------------------------------
+# Structural features
+# ---------------------------------------------------------------------------
+
+def csd_digits(v: int) -> int:
+    """Non-zero digits of *v* in canonical signed-digit form: the shift-add
+    terms of a product by the constant *v*."""
+    v, n = abs(int(v)), 0
+    while v:
+        if v & 1:
+            n += 1
+            v = (v + 1) >> 1 if v & 2 else v >> 1      # ...11 -> -1 then carry; ...01 -> +1
+        else:
+            v >>= 1
+    return n
+
+
+def bram_tiles(depth: int, width: int) -> float:
+    """36 Kb block RAM tiles for a depth x width memory (RAMB18 = 0.5)."""
+    best = min(math.ceil(depth / d) * math.ceil(width / w) for d, w in _RAMB18)
+    return best / 2
+
+
+def lut_rom(depth: int, width: int) -> float:
+    """LUT6 count of a depth x width memory in distributed logic / LUTRAM."""
+    return width * math.ceil(depth / 64) * (1 + (depth > 64) * 0.25)
+
+
+@dataclass
+class Rules:
+    """Inference thresholds of the synthesis tool (chosen on the calibration data)."""
+    dsp_min_product: int = 64       # variable a x b product -> DSP when a * b exceeds this
+    bram_min_bits: int = 640        # line buffer -> block RAM from this size
+
+
+def lutram(depth: int, width: int) -> float:
+    """LUTs of a simple dual-port LUTRAM (one LUT per bit up to 16 words,
+    then a RAM32/64 pair per bit)."""
+    return width * (1 if depth <= 16 else 2 * math.ceil(depth / 64))
+
+
+def _is_dsp(a: int, b: int, rules: Rules) -> bool:
+    return min(a, b) > 2 and a * b > rules.dsp_min_product
+
+
+def stage_features(node, plan=None, device=None, rules: Rules | None = None) -> dict[str, float]:
+    """Structural quantities of one stage (keys are model feature names;
+    ``dsps`` and ``brams`` are the counts from the inference rules)."""
+    from digitalify.operators.registry import OPERATOR_REGISTRY
+
+    rules = rules or Rules()
+    dev = get_device(device if device is not None else (plan.device if plan else None))
+    op = node.op_type
+    fold = plan.fold_of(node.name) if plan is not None else None
+    pipe = plan.pipeline_of(node.name) if plan is not None else None
+    handler = OPERATOR_REGISTRY[op](pipe, fold, dev)
+    xb, yb = node.input_dtype.bits, node.output_dtype.bits
+    out_bits = node.out_features * yb
+    f = {f"is_{op}": 1.0, "skid_bits": float(out_bits), "dsps": 0.0, "brams": 0.0}
+
+    if op == "linear":
+        f.update(_linear_features(node, handler, dev, rules))
+    elif op == "swg":
+        kh, kw = node.attrs["kernel"]
+        h, w, ch = node.input_shape
+        pix = ch * xb
+        n_lb = kh - 1
+        to_bram = n_lb >= 1 and w * pix >= rules.bram_min_bits
+        f["brams"] = bram_tiles(w, pix) if to_bram else 0.0
+        f["lb_lut"] = (n_lb - to_bram) * lutram(w, pix)
+        f["lb_bits"] = float(n_lb * w * pix)
+        f["win_bits"] = float(kh * kw * pix)
+    elif op == "pool":
+        k = int(node.attrs["window"])
+        ch = node.out_features
+        f["pool_bits"] = float((k - 1) * ch * xb)
+        f["reg_bits"] = float(out_bits + ("pool" in handler.pipeline) * math.ceil(k / 2) * ch * xb)
+    elif op == "global_pool":
+        f["gp_bits"] = float(node.out_features * (xb + math.ceil(math.log2(max(2, node.in_pixels)))))
+    elif op == "flatten":
+        f["buf_bits"] = float((node.in_pixels - 1) * node.in_features * xb)
+    elif op == "pad":
+        f["mux_bits"] = float(node.in_features * xb)
+    elif op == "lut":
+        f["table_lut"] = float(node.in_features * lut_rom(2 ** xb, yb))
+    elif op in ("relu", "requant"):
+        f["elem_bits"] = float(node.in_features * xb)
+    return f
+
+
+def _linear_features(node, handler, dev: Device, rules: Rules) -> dict[str, float]:
+    a = node.attrs
+    W = np.asarray(a["weight"])
+    out_f, in_f = W.shape
+    xb, wb, yb = node.input_dtype.bits, a["weight_dtype"].bits, node.output_dtype.bits
+    sb, ab = a["sum_dtype"].bits, a["acc_dtype"].bits
+    pe, simd = handler.fold(node)
+    folded = (pe, simd) != (out_f, in_f)
+    rq, thr = a.get("requant"), a.get("thresholds")
+    pipe = handler.pipeline
+    f: dict[str, float] = {"dsps": 0.0, "brams": 0.0}
+    lanes = pe                                   # requantisers / threshold units
+    if rq is not None:
+        mults = [int(m) for m in rq["multiplier"]]
+        mb = max(m.bit_length() for m in mults) + 1
+        pw = max(ab + mb, max(int(s) for s in rq["shift"]) + 2)
+    if not folded:
+        csd, wbits = _weight_digits(W)
+        nnz = (W != 0).sum(axis=1)
+        f["cmul_terms"] = float(csd.sum())
+        terms = float(csd.sum())
+        if node.input_dtype.signed:          # sign-extended adders over the full sum width
+            f["cmul_signed_bits"] = terms * sb
+        else:
+            f["cmul_unsigned_bits"] = terms * xb
+        f["cmul_area"] = terms * xb * wb
+        f["acc_bits"] = float(out_f * ab)
+        if "products" in pipe:
+            f["reg_bits"] = f.get("reg_bits", 0.0) + float(((W != 0) * (xb + wbits)).sum())
+        for level in handler._mac_cuts(in_f):
+            if level == 0:
+                continue
+            f["reg_bits"] = f.get("reg_bits", 0.0) + float(np.ceil(nnz / 2 ** level).sum() * sb)
+        if rq is not None:
+            f["rq_cmul_bits"] = float(sum(csd_digits(m) for m in mults) * ab)
+    else:
+        nf, sf = out_f // pe, in_f // simd
+        # multiplier lanes whose weights are all zero are removed by synthesis
+        active = (W.reshape(nf, pe, sf, simd) != 0).any(axis=(0, 2))
+        n_mul = int(active.sum())
+        f["vmul_n"] = float(n_mul)
+        if _is_dsp(xb, wb, rules):
+            f["dsps"] += n_mul * _dsp_blocks(xb, wb, dev)
+            f["vmul_dsp"] = float(n_mul)
+        else:
+            f["vmul_bits"] = float(n_mul * xb * wb)
+        f["tree_bits"] = float(np.maximum(active.sum(axis=1) - 1, 0).sum() * sb)
+        f["acc_bits"] = float(pe * (sb + ab))                       # accumulators + finalisation
+        f["rom_lut"] = lut_rom(nf * sf, n_mul * wb)
+        f["xreg_bits"] = float(in_f * xb)
+        f["rot_bits"] = float(in_f * xb) if sf > 1 else 0.0
+        f["outbuf_bits"] = float(out_f * yb)
+        f["fold_ctrl"] = float(math.ceil(math.log2(nf * sf + 1)))
+        reg = pe * sb                                             # accumulators
+        if "products" in pipe:
+            reg += n_mul * (wb + xb) + n_mul * (xb + wb)          # ROM word + x slice, products
+        for level in handler._mac_cuts(simd):
+            if level:
+                reg += math.ceil(simd / 2 ** level) * pe * sb
+        f["reg_bits"] = float(reg)
+        if rq is not None and nf > 1:                             # MULT indexed by the neuron fold
+            if _is_dsp(ab, mb, rules):
+                f["dsps"] += lanes * _dsp_blocks(ab, mb, dev)
+                f["rq_vmul_dsp"] = float(lanes)
+            else:
+                f["rq_vmul_bits"] = float(lanes * ab * mb)
+        elif rq is not None:
+            f["rq_cmul_bits"] = float(sum(csd_digits(m) for m in mults[:lanes]) * ab)
+    # requantisation / thresholds tail, per lane
+    tail = 0
+    if rq is not None:
+        f["rq_bits"] = float(lanes * pw)
+        tail += lanes * (("mult" in pipe) * pw * (1 + handler._extra_product_registers(node))
+                         + ("round" in pipe) * (pw + 2))
+    if thr is not None:
+        n = np.asarray(thr).shape[1]
+        f["thr_bits"] = float(lanes * n * ab) * (nf_of(handler, node) if folded else 1)
+        tail += lanes * ("mult" in pipe) * (2 ** n.bit_length() - 1)
+    tail += lanes * ("acc" in pipe) * ab + out_f * yb               # acc register, output register
+    f["reg_bits"] = f.get("reg_bits", 0.0) + float(tail)
+    return f
+
+
+_DIGITS: dict = {}
+
+
+def _weight_digits(W: np.ndarray):
+    """(CSD digits, signed bit width) of every weight (cached per matrix)."""
+    key = (W.shape, hash(W.tobytes()))
+    if key not in _DIGITS:
+        if len(_DIGITS) > 256:
+            _DIGITS.clear()
+        flat = [int(v) for v in W.ravel()]
+        csd = np.array([csd_digits(v) for v in flat], float).reshape(W.shape)
+        bits = np.array([abs(v).bit_length() + 1 for v in flat], float).reshape(W.shape)
+        _DIGITS[key] = (csd, bits)
+    return _DIGITS[key]
+
+
+def nf_of(handler, node) -> int:
+    pe, _ = handler.fold(node)
+    return node.attrs["weight"].shape[0] // pe
+
+
+def _dsp_blocks(a: int, b: int, dev: Device) -> int:
+    """DSP blocks for one a x b product of signed widths: the operands are
+    split into the unsigned widths of the block's ports (24 x 17 for a 25 x 18
+    multiplier), in the cheaper orientation."""
+    da, db = (w - 1 for w in dev.dsp)
+    a, b = a - 1, b - 1
+    return min(math.ceil(a / da) * math.ceil(b / db), math.ceil(b / da) * math.ceil(a / db))
+
+
+# ---------------------------------------------------------------------------
+# Model
+# ---------------------------------------------------------------------------
+
+@dataclass
+class CostModel:
+    """LUT / FF coefficients per feature, DSP / BRAM inference rules, and
+    the cross-validated error of the calibration."""
+
+    family: str
+    coefficients: dict = field(default_factory=dict)     # {"luts": {feature: c}, "ffs": {...}}
+    rules: Rules = field(default_factory=Rules)
+    error: dict = field(default_factory=dict)            # {"luts": relative error, ...}
+    calibrated_on: str = ""
+    source: str = ""
+
+    def stage(self, node, plan, device=None) -> dict:
+        f = stage_features(node, plan, device, self.rules)
+        out = {r: max(0.0, sum(c * f.get(k, 0.0) for k, c in self.coefficients.get(r, {}).items()))
+               for r in ("luts", "ffs")}
+        out["dsps"], out["brams"] = f["dsps"], f["brams"]
+        return {k: round(v, 1) for k, v in out.items()}
+
+    def to_dict(self) -> dict:
+        return {"family": self.family, "coefficients": self.coefficients,
+                "rules": vars(self.rules), "error": self.error, "calibrated_on": self.calibrated_on}
+
+    @classmethod
+    def from_dict(cls, d: dict, source: str = "") -> CostModel:
+        return cls(d["family"], d.get("coefficients", {}), Rules(**d.get("rules", {})),
+                   d.get("error", {}), d.get("calibrated_on", ""), source)
+
+    def save(self, path) -> None:
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(self.to_dict(), fh, indent=1)
+
+
+_CACHE: dict[str, CostModel] = {}
+_FALLBACK = {"ultrascale": "7series", "ultrascale_plus": "7series", "versal": "7series"}
+
+
+def load_model(device=None) -> CostModel:
+    """The shipped model for *device*'s family (or the closest calibrated one)."""
+    dev = get_device(device)
+    fam = dev.family
+    if fam in _CACHE:
+        return _CACHE[fam]
+    for cand in (fam, _FALLBACK.get(fam)):
+        path = MODELS_DIR / f"{cand}.json"
+        if cand and path.exists():
+            with open(path, encoding="utf-8") as fh:
+                model = CostModel.from_dict(json.load(fh))
+            model.source = (f"calibrated on {model.calibrated_on}" if cand == fam else
+                            f"{fam} not calibrated yet: using the {cand} model ({model.calibrated_on})")
+            _CACHE[fam] = model
+            return model
+    model = CostModel(fam, source="no calibrated model")
+    _CACHE[fam] = model
+    return model
+
+
+def estimate_resources(ir, plan, model: CostModel | None = None) -> dict:
+    """``{"stages": {name: {"luts", "ffs", "dsps", "brams"}}, "total": {...}}``
+    for every stage of *ir* built with *plan*."""
+    model = model or load_model(plan.device)
+    stages = {n.name: model.stage(n, plan) for n in ir.nodes}
+    total = {r: round(sum(s[r] for s in stages.values()), 1) for r in RESOURCES}
+    return {"stages": stages, "total": total}
+
+
+# ---------------------------------------------------------------------------
+# Fitting
+# ---------------------------------------------------------------------------
+
+def nnls(A: np.ndarray, b: np.ndarray, iters: int = 500) -> np.ndarray:
+    """Non-negative least squares (Lawson-Hanson active set)."""
+    m, n = A.shape
+    x = np.zeros(n)
+    passive = np.zeros(n, bool)
+    w = A.T @ (b - A @ x)
+    for _ in range(iters):
+        if passive.all() or w[~passive].max(initial=0) <= 1e-10 * max(1.0, np.abs(w).max()):
+            break
+        j = np.argmax(np.where(passive, -np.inf, w))
+        passive[j] = True
+        while True:
+            z = np.zeros(n)
+            z[passive] = np.linalg.lstsq(A[:, passive], b, rcond=None)[0]
+            if (z[passive] > 0).all():
+                x = z
+                break
+            neg = passive & (z <= 0)
+            alpha = np.min(x[neg] / (x[neg] - z[neg]))
+            x = x + alpha * (z - x)
+            passive &= x > 1e-12
+        w = A.T @ (b - A @ x)
+    return x
+
+
+def samples_table(data: dict, rules: Rules | None = None) -> list[dict]:
+    """One row per synthesised stage: ``{"run", "case", "stage", "op",
+    "features", "measured"}``, rebuilt from the plans in *data*."""
+    from digitalify.calibration import build_case
+    from digitalify.frontend.qonnx_importer import from_qonnx
+    from digitalify.planner import Plan
+
+    rows, models = [], {}
+    for s in data["samples"]:
+        if "stages" not in s:
+            continue
+        plan = Plan.from_dict(s["plan"])
+        if s["case"] not in models:
+            models[s["case"]] = build_case(s["case"])
+        ir = from_qonnx(models[s["case"]], thresholds=plan.thresholds_map())
+        plan.check(ir)
+        for node in ir.nodes:
+            meas = s["stages"].get(node.name)
+            if meas is None:
+                continue
+            rows.append({"run": s["run"], "case": s["case"], "stage": node.name, "op": node.op_type,
+                         "features": stage_features(node, plan, rules=rules),
+                         "measured": {"luts": meas["luts"] or 0, "ffs": meas["flip_flops"] or 0,
+                                      "dsps": meas["dsps"] or 0, "brams": meas["brams"] or 0.0}})
+    return rows
+
+
+def _fit_resource(rows, resource: str) -> dict:
+    names = sorted({k for r in rows for k in r["features"] if k not in ("dsps", "brams")})
+    A = np.array([[r["features"].get(k, 0.0) for k in names] for r in rows])
+    b = np.array([r["measured"][resource] for r in rows], float)
+    # relative weighting: large stages must not drown small ones
+    wgt = 1.0 / np.sqrt(np.maximum(b, 50.0))
+    x = nnls(A * wgt[:, None], b * wgt)
+    return {k: round(float(c), 4) for k, c in zip(names, x) if c > 0}
+
+
+def _predict(coef: dict, features: dict) -> float:
+    return sum(c * features.get(k, 0.0) for k, c in coef.items())
+
+
+def fit(data: dict, rules: Rules | None = None) -> CostModel:
+    """Fit LUT / FF coefficients on calibration *data* (from
+    :func:`digitalify.calibration.collect`) and measure the error of the
+    whole-network totals by leaving each network out of the fit in turn."""
+    rules = rules or Rules()
+    rows = samples_table(data, rules)
+    coefs = {r: _fit_resource(rows, r) for r in ("luts", "ffs")}
+    model = CostModel(data["family"], coefs, rules,
+                      calibrated_on=f"{data['device']}, {len({r['run'] for r in rows})} syntheses, "
+                                    f"{len(rows)} stages ({data.get('created', '')})")
+    model.error = cross_validate(rows, rules)
+    return model
+
+
+def cross_validate(rows: list[dict], rules: Rules) -> dict:
+    """Median and worst relative error of each network's totals, every
+    network predicted by a model fitted without it."""
+    cases = sorted({r["case"] for r in rows})
+    errs = {r: [] for r in RESOURCES}
+    for case in cases:
+        train = [r for r in rows if r["case"] != case]
+        coefs = {r: _fit_resource(train, r) for r in ("luts", "ffs")}
+        for run in sorted({r["run"] for r in rows if r["case"] == case}):
+            test = [r for r in rows if r["run"] == run]
+            for res in RESOURCES:
+                meas = sum(r["measured"][res] for r in test)
+                pred = sum(_predict(coefs[res], r["features"]) if res in coefs else r["features"][res]
+                           for r in test)
+                if meas >= (1 if res in ("dsps", "brams") else 100):
+                    errs[res].append(abs(pred - meas) / meas)
+    return {res: {"median": round(float(np.median(e)), 3), "max": round(float(np.max(e)), 3),
+                  "runs": len(e)} for res, e in errs.items() if e}
+
+
+def calibrate(data, save: bool = True) -> CostModel:
+    """Fit a model on calibration *data* (a dict or the path of a file from
+    :func:`digitalify.calibration.collect`) and, with *save*, install it as
+    the model of that device family (``digitalify/cost_models/<family>.json``)."""
+    if not isinstance(data, dict):
+        from digitalify.calibration import load
+        data = load(data)
+    model = fit(data)
+    if save:
+        model.save(MODELS_DIR / f"{model.family}.json")
+        _CACHE.pop(model.family, None)
+        for fam, base in _FALLBACK.items():
+            if base == model.family:
+                _CACHE.pop(fam, None)
+    return model

@@ -21,7 +21,7 @@ import html
 from digitalify.device import get_device, list_devices
 from digitalify.ir.graph import IRGraph
 from digitalify.operators.base import normalize_pipeline
-from digitalify.planner import Plan, load_plan, make_plan
+from digitalify.planner import Plan, _res, budget_text, load_plan, make_plan, resources_text
 
 LINEAR_FLAGS = ("products", "tree", "acc", "mult", "round")
 
@@ -30,6 +30,8 @@ def plan_html(plan: Plan) -> str:
     """HTML table of a plan's knobs and estimates (``Plan._repr_html_``)."""
     obj = plan.objective
     target = f"{obj['fps']:,.0f} inferences/s" if obj.get("fps") else "maximum throughput"
+    if obj.get("budget"):
+        target += ", budget " + budget_text(obj["budget"])
     head = (f"<b>{html.escape(plan.model)}</b> on <b>{html.escape(str(plan.device))}</b><br>"
             f"Target: {target} at {obj['clock_mhz']:g} MHz")
     rows = []
@@ -45,10 +47,14 @@ def plan_html(plan: Plan) -> str:
         rows.append(f"<tr{style}><td>{name}</td><td>{k['op']}</td><td>{fold}</td>"
                     f"<td>{est.get('multipliers', '&ndash;')}</td>"
                     f"<td style='text-align:right'>{est.get('clocks_per_inference', 0):,}</td>"
-                    f"<td style='text-align:right'>{est.get('latency', '')}</td><td>{thr}</td>"
+                    f"<td style='text-align:right'>{est.get('latency', '')}</td>"
+                    + "".join(f"<td style='text-align:right'>{_res(est.get(r))}</td>"
+                              for r in ("luts", "ffs", "dsps", "brams"))
+                    + f"<td>{thr}</td>"
                     f"<td>{html.escape(', '.join(k.get('pipeline', [])) or '-')}</td></tr>")
     table = ("<table><tr><th>stage</th><th>op</th><th>fold (PE &times; SIMD)</th><th>mults</th>"
-             "<th>clocks / inference</th><th>latency</th><th>thresholds</th><th>pipeline</th></tr>"
+             "<th>clocks / inference</th><th>latency</th><th>LUT</th><th>FF</th><th>DSP</th><th>BRAM</th>"
+             "<th>thresholds</th><th>pipeline</th></tr>"
              + "".join(rows) + "</table>")
     e = plan.estimate
     foot = ""
@@ -56,8 +62,18 @@ def plan_html(plan: Plan) -> str:
         foot = (f"<p><b>{e['fps']:,.0f} inferences/s</b> ({e['clocks_per_inference']:,} clocks per "
                 f"inference, bottleneck <b>{e['bottleneck']}</b>), latency {e['latency_clocks']:,} clocks, "
                 f"{e['multipliers']:,} multipliers in linear stages</p>")
+        if e.get("resources"):
+            from digitalify.cost import load_model
+            foot += (f"<p>Resources (estimated): <b>{html.escape(resources_text(e, plan.device))}</b>"
+                     f"<br><small>{html.escape(_model_note(load_model(plan.device)))}</small></p>")
     notes = "".join(f"<p style='color:#b36b00'>&#9888; {html.escape(n)}</p>" for n in plan.notes)
     return f"<div>{head}{table}{foot}{notes}</div>"
+
+
+def _model_note(model) -> str:
+    err = model.error.get("luts")
+    acc = f"; typical error {err['median'] * 100:.0f}% on LUTs" if err else ""
+    return f"Resource model: {model.source}{acc}."
 
 
 def _divisors(n: int) -> list[int]:
@@ -73,18 +89,18 @@ class PlanEditor:
         The QONNX network.
     plan : Plan | path, optional
         Start from this plan instead of planning from ``device`` / ``fps``.
-    device, fps, clock_mhz, name
+    device, fps, clock_mhz, name, budget
         As in :func:`digitalify.plan`.
     """
 
-    def __init__(self, model, plan=None, device=None, fps=None, clock_mhz=None, name=None):
+    def __init__(self, model, plan=None, device=None, fps=None, clock_mhz=None, name=None, budget=None):
         import ipywidgets as w
 
         if isinstance(model, IRGraph):
             raise TypeError("The editor needs the QONNX model (the thresholds knob re-imports it).")
         self.model, self.name = model, name
         self.plan = load_plan(plan) if plan is not None else make_plan(
-            model, device=device, fps=fps, clock_mhz=clock_mhz, name=name)
+            model, device=device, fps=fps, clock_mhz=clock_mhz, name=name, budget=budget)
         self._ir = None
         self._busy = False
 
@@ -94,6 +110,10 @@ class PlanEditor:
         self.fps_w = w.FloatText(value=self.plan.objective.get("fps") or 0.0,
                                  description="Inferences/s", tooltip="0 = maximum throughput")
         self.clock_w = w.FloatText(value=self.plan.objective["clock_mhz"], description="Clock MHz")
+        self.budget_w = w.BoundedFloatText(value=_budget_pct(self.plan), min=0, max=100, step=5,
+                                           description="Budget %",
+                                           tooltip="Share of every resource of the device (0 = no limit "
+                                                   "with a target, whole device without)")
         replan = w.Button(description="Re-plan", button_style="primary",
                           tooltip="New device / target; keeps the knobs changed by hand")
         replan.on_click(lambda _: self._guard(self.replan))
@@ -110,7 +130,7 @@ class PlanEditor:
         self.summary_w = w.HTML()
         self.message_w = w.HTML()
         self.widget = w.VBox([
-            w.HBox([self.device_w, self.fps_w, self.clock_w, replan]),
+            w.HBox([self.device_w, self.fps_w, self.clock_w, self.budget_w, replan]),
             w.HTML("<b>Knobs per stage</b> (changes update the estimates)"),
             self.rows_box,
             self.summary_w,
@@ -129,19 +149,22 @@ class PlanEditor:
 
     # ---- actions ------------------------------------------------------------------
 
-    def replan(self, device=None, fps=None, clock_mhz=None) -> Plan:
-        """Plan again for a new device / target (the widget values by default),
-        keeping every knob changed by hand."""
+    def replan(self, device=None, fps=None, clock_mhz=None, budget=None) -> Plan:
+        """Plan again for a new device / target / budget (the widget values by
+        default), keeping every knob changed by hand."""
         device = device or self.device_w.value
         fps = fps if fps is not None else (self.fps_w.value or None)
         clock_mhz = clock_mhz or self.clock_w.value or None
+        if budget is None and self.budget_w.value:
+            budget = self.budget_w.value / 100
         self.plan = make_plan(self.model, device=get_device(device), fps=fps, clock_mhz=clock_mhz,
-                              keep=self.plan, name=self.name)
+                              keep=self.plan, name=self.name, budget=budget)
         self._busy = True
         try:
             self.device_w.value = self.plan.device.name
             self.fps_w.value = self.plan.objective.get("fps") or 0.0
             self.clock_w.value = self.plan.objective["clock_mhz"]
+            self.budget_w.value = _budget_pct(self.plan)
         finally:
             self._busy = False
         self._ir = None
@@ -266,6 +289,18 @@ class PlanEditor:
         self.message_w.value = f"<p>{html.escape(text)}</p>"
 
 
-def interface(model, plan=None, device=None, fps=None, clock_mhz=None, name=None) -> PlanEditor:
+def _budget_pct(plan: Plan) -> float:
+    """The budget as one share of the device (the largest share), in %."""
+    from digitalify.planner import device_caps
+    budget = plan.objective.get("budget")
+    if not budget:
+        return 0.0
+    caps = device_caps(plan.device)
+    return round(max(100 * v / caps[r] for r, v in budget.items() if caps.get(r)), 1)
+
+
+def interface(model, plan=None, device=None, fps=None, clock_mhz=None, name=None,
+              budget=None) -> PlanEditor:
     """Open the notebook editor for *model* (see :class:`PlanEditor`)."""
-    return PlanEditor(model, plan=plan, device=device, fps=fps, clock_mhz=clock_mhz, name=name)
+    return PlanEditor(model, plan=plan, device=device, fps=fps, clock_mhz=clock_mhz, name=name,
+                      budget=budget)

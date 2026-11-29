@@ -138,8 +138,10 @@ class VivadoService:
                    poll_s: float = 5.0, timeout_s: float = 4 * 3600) -> dict:
         """Synthesise *files* (``{name: VHDL}``) with *top* as top entity.
 
-        Returns ``{"utilization", "timing", "power", "elapsed_sec", "board",
-        "job_id"}``; raises :class:`SynthesisError` when Vivado fails."""
+        Returns ``{"utilization", "timing", "power", "hierarchy", "elapsed_sec",
+        "board", "job_id"}`` (``hierarchy``: utilisation of the top and of each
+        instance in it, one dict per row); raises :class:`SynthesisError` when
+        Vivado fails."""
         board = self.board_for(device)
         up = self._client.post("/upload", files=[("files", (n, s.encode(), "text/plain"))
                                                   for n, s in files.items()])
@@ -159,7 +161,8 @@ class VivadoService:
             raise SynthesisError(f"Synthesis of '{top}' failed: {res.get('error')}\n"
                                  + (res.get("log_tail") or "")[-3000:])
         return {"utilization": res.get("utilization"), "timing": res.get("timing"),
-                "power": res.get("power"), "elapsed_sec": res.get("elapsed_sec"),
+                "power": res.get("power"), "hierarchy": res.get("hierarchy"),
+                "elapsed_sec": res.get("elapsed_sec"),
                 "board": board, "job_id": jid}
 
     def log(self, job_id: str, kind: str = "synthesis") -> str:

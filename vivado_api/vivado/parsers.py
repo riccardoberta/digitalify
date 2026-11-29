@@ -200,3 +200,59 @@ def parse_power(report: str) -> dict:
         "junction_temp_c": _power_float(report, "Junction Temperature (C)"),
         "confidence":      _power_field(report, "Confidence Level"),
     }
+
+
+# ---------------------------------------------------------------------------
+# Hierarchical utilization  (report_utilization -hierarchical)
+# ---------------------------------------------------------------------------
+#  +-----------------+-------------+------------+------------+---------+------+-----+--------+--------+--------------+
+#  |     Instance    |    Module   | Total LUTs | Logic LUTs | LUTRAMs | SRLs | FFs | RAMB36 | RAMB18 | DSP48 Blocks |
+#  +-----------------+-------------+------------+------------+---------+------+-----+--------+--------+--------------+
+#  | net_top         |       (top) |       4756 |       4700 |      56 |    0 | ... |
+#  |   net_lin0_inst | net_lin0    |       1200 |  ...
+#
+# Column sets differ between families (URAM, "DSP Blocks"), so columns are
+# found by their header.
+
+_HIER_COLUMNS = {
+    "total luts": "luts", "logic luts": "logic_luts", "lutrams": "lut_ram", "srls": "srls",
+    "ffs": "flip_flops", "ramb36": "ramb36", "ramb18": "ramb18", "uram": "urams",
+    "urams": "urams", "dsp48 blocks": "dsps", "dsp blocks": "dsps", "dsps": "dsps",
+}
+
+
+def parse_hierarchy(report: str) -> list[dict] | None:
+    """Rows of a hierarchical utilization report: the top (depth 0) and the
+    instances below it, with their depth from the indentation.  Rows for the
+    top's own logic (``(top)`` in parentheses as instance name) are skipped."""
+    rows, header = [], None
+    for line in report.splitlines():
+        if not line.startswith("|"):
+            continue
+        cells = line.split("|")[1:-1]
+        if header is None:
+            if cells and cells[0].strip().lower() == "instance":
+                header = [c.strip().lower() for c in cells]
+            continue
+        name_cell = cells[0]
+        name = name_cell.strip()
+        if not name or name.startswith("("):
+            continue
+        depth = (len(name_cell) - len(name_cell.lstrip(" ")) - 1) // 2
+        row: dict = {"instance": name, "depth": depth}
+        for key, cell in zip(header[1:], cells[1:]):
+            cell = cell.strip()
+            if key == "module":
+                row["module"] = cell.strip("()") if cell else None
+                continue
+            field = _HIER_COLUMNS.get(key)
+            if field is None:
+                continue
+            try:
+                row[field] = int(float(cell.replace(",", "")))
+            except ValueError:
+                row[field] = None
+        if row.get("ramb36") is not None or row.get("ramb18") is not None:
+            row["brams"] = (row.get("ramb36") or 0) + (row.get("ramb18") or 0) / 2
+        rows.append(row)
+    return rows or None

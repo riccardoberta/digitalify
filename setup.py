@@ -7,6 +7,7 @@ setup(
     author="Riccardo Berta",
     author_email="riccardo.berta@unige.it",
     packages=find_packages(include=["digitalify", "digitalify.*"]),
+    package_data={"digitalify": ["cost_models/*.json"]},
     python_requires=">=3.10",
     install_requires=[
         "numpy>=1.24",

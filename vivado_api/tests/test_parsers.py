@@ -49,3 +49,23 @@ def test_fractional_bram_tiles():
 """
     u = parse_utilization(report)
     assert u["brams"] == 5.5 and u["bram_pct"] == 1.51
+
+
+def test_parse_hierarchy():
+    from vivado.parsers import parse_hierarchy
+    report = """1. Utilization by Hierarchy
+---------------------------
+
++--------------------+--------------+------------+------------+---------+------+-------+--------+--------+--------------+
+|      Instance      |    Module    | Total LUTs | Logic LUTs | LUTRAMs | SRLs |  FFs  | RAMB36 | RAMB18 | DSP48 Blocks |
++--------------------+--------------+------------+------------+---------+------+-------+--------+--------+--------------+
+| net_top            |        (top) |       4756 |       4700 |      56 |    0 | 12713 |      1 |      1 |            4 |
+|   (net_top)        |        (top) |          0 |          0 |       0 |    0 |     0 |      0 |      0 |            0 |
+|   net_linear_0_inst | net_linear_0 |       1200 |       1190 |      10 |    0 |  3000 |      0 |      1 |            2 |
++--------------------+--------------+------------+------------+---------+------+-------+--------+--------+--------------+
+"""
+    rows = parse_hierarchy(report)
+    assert [r["instance"] for r in rows] == ["net_top", "net_linear_0_inst"]
+    assert rows[0]["depth"] == 0 and rows[1]["depth"] == 1
+    assert rows[0]["brams"] == 1.5 and rows[1]["dsps"] == 2 and rows[1]["module"] == "net_linear_0"
+    assert rows[1]["flip_flops"] == 3000 and rows[0]["module"] == "top"

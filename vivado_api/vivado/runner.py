@@ -29,7 +29,7 @@ from job_store import job_dir, resolve_upload_path, get_job
 from models import (
     VHDL_IDENTIFIER_PATTERN, RUNTIME_PATTERN, SynthStrategy, FlattenHierarchy,
 )
-from vivado.parsers import parse_utilization, parse_timing, parse_power
+from vivado.parsers import parse_hierarchy, parse_utilization, parse_timing, parse_power
 
 _LOG_TAIL_CHARS = 4000
 
@@ -182,6 +182,7 @@ puts "INFO: Synthesis finished."
 # ── Reports ──────────────────────────────────────────────────────────────────
 puts "INFO: Writing reports ..."
 report_utilization    -file "$work_dir/utilization.rpt"
+report_utilization    -hierarchical -hierarchical_depth 1 -file "$work_dir/utilization_hier.rpt"
 report_timing_summary -file "$work_dir/timing.rpt"     -quiet
 report_power          -file "$work_dir/power.rpt"       -quiet
 
@@ -353,7 +354,7 @@ def run_synthesis(
     Blocking function — call from a thread-pool executor.
 
     Runs Vivado synthesis, writes reports, returns a result dict with keys:
-    elapsed_sec, utilization, timing, power, log_tail, error.
+    elapsed_sec, utilization, timing, power, hierarchy, log_tail, error.
     """
     state = get_job(job_id)
     board  = BOARD_CATALOG[state["board_id"]]
@@ -396,6 +397,7 @@ def run_synthesis(
     util  = _load_and_parse(work / "utilization.rpt", parse_utilization)
     timing = _load_and_parse(work / "timing.rpt",     parse_timing)
     power  = _load_and_parse(work / "power.rpt",      parse_power)
+    hier   = _load_and_parse(work / "utilization_hier.rpt", parse_hierarchy)
     if timing is not None:
         timing.update(_fmax(clock_period_ns, timing.get("wns_ns")))
 
@@ -404,6 +406,7 @@ def run_synthesis(
         "utilization":  util,
         "timing":       timing,
         "power":        power,
+        "hierarchy":    hier,
         "log_tail":     tail,
         "error":        None,
     }

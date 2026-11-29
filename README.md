@@ -107,18 +107,11 @@ print(digitalify.simulate(model).summary())
 
 ### From a target: plans
 
-Instead of choosing folding and pipelining by hand, give a device and a throughput target. `digitalify.plan` chooses the knobs of every stage, and you can edit any of them before building:
+Instead of choosing folding and pipelining by hand, give a device and an objective: a throughput target, a resource budget, or both. `digitalify.plan` chooses the knobs of every stage, and you can edit any of them before building:
 
 ```python
 p = digitalify.plan(model, device="kv260", fps=20_000)   # part, board or family
 print(p.summary())
-# stage     fold (PE, SIMD)     mults  clocks/inf  latency  pipeline        (MNIST CNN)
-# linear_0  4 x 1, thresholds   4      12,168      25       products, tree, acc, mult
-# pool_0    -                   -      169         3        pool
-# linear_1  1 x 12, thresholds  12     11,616      106      products, tree, acc, mult
-# pool_1    -                   -      25          3        pool
-# linear_2  1 x 1               1      4,000       4010     products, tree, acc, mult:3, round
-# Estimate: 12,168 clocks per inference (bottleneck linear_0) -> 24,655 inferences/s at 300 MHz; ...
 p.save("plan.json")                                       # or .yaml; edit it if you like
 files = digitalify.convert(model, plan="plan.json", output_dir="vhdl_out/")
 ```
@@ -129,6 +122,24 @@ In Jupyter the same plan opens as an editor: one row of knobs per stage, estimat
 ui = digitalify.interface(model, device="kv260", fps=20_000)
 ui                       # shows the editor; ui.plan is the plan being edited
 ```
+
+Without a target, the planner looks for the highest throughput that fits the device, or the `budget` you give: a share of every resource (`budget=0.5`) or counts and shares per resource (`{"luts": 20000, "dsps": 0.1}`). With both a target and a budget, the target is lowered when it does not fit, and a note says so:
+
+```python
+p = digitalify.plan(cifar, device="xc7a35t", budget={"luts": 0.5})
+print(p.summary())
+# stage     fold (PE, SIMD)  mults  clocks/inf  latency  LUT    FF     DSP  BRAM  pipeline
+# linear_0  2 x 9            18     24,576      35       1,130  1,198  0    0     products, tree, acc, mult, round
+# pool_0    -                -      256         3        92     317    0    0     pool
+# linear_1  1 x 48           48     24,576      109      2,215  2,383  0    0     products, tree, acc, mult, round
+# pool_1    -                -      64          3        150    606    0    0     pool
+# linear_2  1 x 24           24     24,576      396      2,327  2,413  0    0     products, tree, acc, mult, round
+# linear_3  1 x 1            1      320         328      461    778    0    0     products, tree, acc, mult, round
+# Estimate: 24,576 clocks per inference (bottleneck linear_0) -> 8,138 inferences/s at 200 MHz; ...
+# Resources (estimated, whole network): 9,157 LUT (44%), 17,093 FF (41.1%), 0 DSP (0%), 6.5 BRAM (13%)
+```
+
+Vivado on that plan: 9,301 LUT, 17,909 FF, 0 DSP, 6.5 BRAM.
 
 What the plan holds:
 
@@ -141,12 +152,30 @@ What the plan holds:
 
 How the planner chooses them:
 
-* **Folding.** Each linear stage gets the fewest multipliers that keep up with `fps` at the clock (by default, the device's nominal clock: 200 MHz on 7-series, 300 on UltraScale(+), 350 on Versal). Ties go to fewer PEs. Without `fps`, every stage is fully parallel. If a stage cannot keep up (a padding stage, or a knob you fixed), the plan says so, and the other stages are balanced to that bottleneck instead of wasting multipliers.
+* **Folding.** Each linear stage gets the fewest multipliers that keep up with `fps` at the clock (by default, the device's nominal clock: 200 MHz on 7-series, 300 on UltraScale(+), 350 on Versal). Ties go to fewer PEs. If a stage cannot keep up (a padding stage, or a knob you fixed), the plan says so, and the other stages are balanced to that bottleneck instead of wasting multipliers.
+* **Budget.** Without `fps`, the budget is the whole device and every stage is fully parallel if the network fits. Otherwise the planner searches for the fastest plan whose estimated resources fit (a binary search over the throughputs the folds can reach).
 * **Pipelining.** Every register the stage can use, plus as many product registers as the device's DSP multiplier needs: 25 × 18 on 7-series, 27 × 18 on UltraScale(+), 27 × 24 on Versal.
 * **Thresholds.** The `"auto"` rule of `from_qonnx`.
 * **Your edits.** `keep=` takes an edited plan (the editor's "Re-plan" does this). Every knob that differs from what the planner suggests for that plan's own device and target stays fixed, and the rest are re-planned. `fixed={"linear_1": {"fold": (2, 40)}}` does the same from Python.
 
-The estimates are exact for throughput (clocks per inference in steady state) and latency (clocks without stalls). The resource figure is the multiplier count; a calibrated LUT / FF / DSP / BRAM model is the next step. A plan built for another network, or with a fold that does not divide its layer, is rejected with a message.
+The estimates are exact for throughput (clocks per inference in steady state) and latency (clocks without stalls). LUT, FF, DSP and BRAM come from a resource model (`digitalify.cost`) calibrated on 34 Vivado syntheses of the benchmark networks (278 stages). The calibration covers fully parallel plans, three throughputs per network, and plans without pipeline registers. Each network was predicted by a model fitted without it, with these whole-network errors:
+
+| Resource | Median error | Worst |
+|---|---:|---:|
+| LUT | 8 % | 42 % (fully parallel MLPs) |
+| FF | 5 % | 24 % |
+| DSP | exact | exact |
+| BRAM | exact | exact |
+
+DSPs and BRAMs follow the rules Vivado applied in those syntheses:
+
+* Only variable products wider than 64 bits (width × width) use DSPs.
+* A line buffer of at least 640 bits goes to block RAM.
+* Weight ROMs stay in LUTs.
+
+The model is calibrated for 7-series. UltraScale(+) and Versal use it until they get their own calibration, and the notebook says so. Leave some margin when a plan nearly fills a device: the LUT estimate tends to be a few percent low.
+
+A plan built for another network, or with a fold that does not divide its layer, is rejected with a message.
 
 No model at hand? `digitalify.testing` builds QONNX models with plain `onnx.helper`:
 
@@ -372,6 +401,16 @@ Every case passes verification against QONNX and GHDL simulation. Inferences/s i
 * Folded designs keep their weights in LUT ROMs: `anomaly_ae` has 164 multipliers but 17 k LUTs for 21 k six-bit weights. Block RAM for weights is the fix.
 * Three cases miss 200 MHz by up to 6 %.
 
+The table printed by `run_benchmark` also shows the resource model's estimate next to each measured figure. The model is recalibrated by synthesising the calibration set and refitting:
+
+```python
+from digitalify.calibration import collect
+from digitalify.cost import calibrate
+
+collect(device="xc7a200t", vivado=vivado, save_to="benchmarks/calibration/xc7a200t.json")
+calibrate("benchmarks/calibration/xc7a200t.json")      # writes digitalify/cost_models/7series.json
+```
+
 `VivadoService(url, api_key)` uses a `vivado_api` server running elsewhere, for example one with device support that is not installed locally.
 
 ## Testing
@@ -416,7 +455,10 @@ digitalify/
 ├── benchmark.py              # suite of networks, run_benchmark(), BenchmarkReport
 ├── synthesis.py              # VivadoService: synthesis through vivado_api (local or remote)
 ├── device.py                 # device profiles (DSP width, resources, nominal clock), boards
-├── planner.py                # Plan: per-stage knobs from a target, JSON / YAML, user edits
+├── planner.py                # Plan: per-stage knobs from a target / budget, JSON / YAML, user edits
+├── cost.py                   # resource model: LUT / FF / DSP / BRAM per stage, fit, calibrate()
+├── cost_models/              # fitted coefficients per device family (7series.json)
+├── calibration.py            # syntheses for the resource model (per-stage utilisation)
 ├── exceptions.py             # UnsupportedOperatorError, QONNXImportError, VHDLGenerationError
 ├── quant.py                  # rounding modes, fixed-point requant multipliers
 ├── verify.py                 # integer model vs QONNX execution
@@ -540,6 +582,8 @@ After synthesis completes, three structured reports are available:
 **Timing** — worst-case setup slack (WNS), total negative slack (TNS), hold slack (WHS/THS), a boolean `timing_met` (setup), the `clock_period_ns` used and the implied `fmax_mhz` = 1000 / (period − WNS). These are post-synthesis estimates; hold is only meaningful after implementation.
 
 **Power** — total on-chip power, split into dynamic and static components, plus junction temperature and confidence level.
+
+**Hierarchy** — the same utilisation for the top and for every instance in it (`report_utilization -hierarchical`). For a digitalify network this gives the resources of each stage, which the resource model is calibrated on.
 
 ### End-to-end with digitalify
 

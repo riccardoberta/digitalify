@@ -18,6 +18,9 @@ From a target instead of hand-picked knobs (in Jupyter):
 >>> ui = digitalify.interface("model.onnx", device="kv260", fps=20_000)
 >>> ui            # editor: knobs per stage, estimates, Build / Simulate / Save
 >>> files = digitalify.convert("model.onnx", plan=ui.plan)
+
+Or from a resource budget: the fastest plan whose estimated LUT / FF / DSP /
+BRAM fit (``digitalify.plan(model, device="xc7a35t", budget=0.5)``).
 """
 
 from __future__ import annotations

@@ -41,7 +41,7 @@ from models import (
     ReportsResponse, SimulationRequest, SimulationResult,
     SynthesisRequest, SynthesisResult,
     UploadResponse, UploadedFile,
-    UtilizationReport, TimingReport, PowerReport,
+    InstanceUtilization, UtilizationReport, TimingReport, PowerReport,
 )
 from vivado.runner import run_synthesis, run_simulation
 
@@ -421,6 +421,7 @@ def get_synthesis_result(_: Auth, job_id: JobId) -> SynthesisResult:
         utilization=_util(syn.get("utilization")),
         timing=_timing(syn.get("timing")),
         power=_power(syn.get("power")),
+        hierarchy=[InstanceUtilization(**r) for r in syn["hierarchy"]] if syn.get("hierarchy") else None,
         log_tail=syn.get("log_tail"),
         error=syn.get("error"),
     )
@@ -490,7 +491,7 @@ def get_reports(_: Auth, job_id: JobId) -> ReportsResponse:
     work = job_store.job_dir(job_id)
 
     raw: dict[str, str] = {}
-    for rpt in ("utilization.rpt", "timing.rpt", "power.rpt"):
+    for rpt in ("utilization.rpt", "utilization_hier.rpt", "timing.rpt", "power.rpt"):
         path = work / rpt
         if path.exists():
             raw[rpt.replace(".rpt", "")] = path.read_text(

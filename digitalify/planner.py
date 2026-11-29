@@ -21,9 +21,13 @@ build with the result.  Re-planning with ``keep=<edited plan>`` keeps every
 knob the user changed and re-balances the others around it.
 
 Estimates are exact for throughput (steady-state clocks per inference, from
-the folding) and latency (clocks, without stalls); resource estimates beyond
-the multiplier count need the cost model that will come with the benchmark
-calibration.
+the folding) and latency (clocks, without stalls); LUT / FF / DSP / BRAM come
+from the resource model calibrated on Vivado syntheses (:mod:`digitalify.cost`).
+
+The objective is a target throughput (``fps``), a resource budget
+(``budget``), or both: without ``fps`` the planner looks for the highest
+throughput that fits the budget (the whole device by default); with both,
+the target is lowered when it does not fit.
 """
 
 from __future__ import annotations
@@ -52,13 +56,16 @@ class Plan:
         Name of the network (IR graph) the plan was made for.
     device : Device
     objective : dict
-        ``{"fps": target inferences per second or None, "clock_mhz": clock}``.
+        ``{"fps": target inferences per second or None, "clock_mhz": clock,
+        "budget": {resource: maximum} or None}``.
     nodes : dict[str, dict]
         ``{stage_name: {"op": ..., <knobs>..., "estimate": {...}}}`` for every
         stage with knobs (``linear``, ``pool``).
     estimate : dict
         Whole-network figures: ``clocks_per_inference``, ``fps``,
-        ``bottleneck``, ``latency_clocks``, ``multipliers``.
+        ``bottleneck``, ``latency_clocks``, ``multipliers``, ``resources``
+        (estimated ``luts``, ``ffs``, ``dsps``, ``brams``) and
+        ``utilization`` (the same in % of the device).
     notes : list[str]
         Warnings from planning or checking (unreachable target, ...).
     """
@@ -114,7 +121,7 @@ class Plan:
                         f"imported network has {'thresholds' if has else 'a multiplier'} there"
                         + (" (thresholds need a requantised output of at most 8 bits)."
                            if knobs["thresholds"] else "; import it with this plan's thresholds."))
-        self.notes = [n for n in self.notes if not n.startswith("target")]
+        self.notes = [n for n in self.notes if not n.startswith(("target", "estimated"))]
         _estimate(ir, self)
         return self
 
@@ -123,8 +130,11 @@ class Plan:
     def summary(self) -> str:
         fps, clock = self.objective.get("fps"), self.objective["clock_mhz"]
         target = f"target {fps:,.0f} inferences/s" if fps else "target: maximum throughput"
+        if self.objective.get("budget"):
+            target += ", budget " + budget_text(self.objective["budget"])
         lines = [f"Plan for '{self.model}' on {self.device}", f"{target}, clock {clock:g} MHz", ""]
-        rows = [("stage", "fold (PE, SIMD)", "mults", "clocks/inf", "latency", "pipeline")]
+        rows = [("stage", "fold (PE, SIMD)", "mults", "clocks/inf", "latency", "LUT", "FF", "DSP", "BRAM",
+                 "pipeline")]
         for name, k in self.nodes.items():
             est = k.get("estimate", {})
             if k["op"] == "linear":
@@ -135,6 +145,7 @@ class Plan:
                 fold = "-"
             rows.append((name, fold, f"{est.get('multipliers', '-')}",
                          f"{est.get('clocks_per_inference', 0):,}", f"{est.get('latency', '')}",
+                         *(_res(est.get(r)) for r in ("luts", "ffs", "dsps", "brams")),
                          ", ".join(k.get("pipeline", [])) or "-"))
         widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
         lines += ["  ".join(c.ljust(w) for c, w in zip(r, widths)).rstrip() for r in rows]
@@ -144,6 +155,8 @@ class Plan:
                           f"(bottleneck {e['bottleneck']}) -> {e['fps']:,.0f} inferences/s at {clock:g} MHz; "
                           f"latency {e['latency_clocks']:,} clocks; {e['multipliers']:,} multipliers "
                           f"in linear stages"]
+            if e.get("resources"):
+                lines.append("Resources (estimated, whole network): " + resources_text(e, self.device))
         lines += [f"Note: {n}" for n in self.notes]
         return "\n".join(lines)
 
@@ -179,6 +192,7 @@ class Plan:
         device = get_device(data.get("device"))
         objective.setdefault("fps", None)
         objective.setdefault("clock_mhz", device.clock_mhz)
+        objective.setdefault("budget", None)
         nodes = {}
         for name, knobs in (data.get("nodes") or {}).items():
             op = knobs.get("op")
@@ -213,7 +227,7 @@ class Plan:
 # ---------------------------------------------------------------------------
 
 def make_plan(model, device=None, fps: float | None = None, clock_mhz: float | None = None,
-              keep=None, fixed: dict | None = None, name: str | None = None) -> Plan:
+              keep=None, fixed: dict | None = None, name: str | None = None, budget=None) -> Plan:
     """
     Choose the knobs of every stage of *model* for *device*.
 
@@ -228,8 +242,17 @@ def make_plan(model, device=None, fps: float | None = None, clock_mhz: float | N
     fps : float, optional
         Target inferences per second.  Each linear stage is folded to the
         fewest multipliers that keep up with it, balanced to the slowest
-        stage when the target cannot be met.  ``None``: maximum throughput
-        (every linear stage fully parallel).
+        stage when the target cannot be met.  ``None``: the highest
+        throughput that fits the budget (every linear stage fully parallel
+        when the whole network fits).
+    budget : float | dict, optional
+        Resources the network may use: a fraction of the device for every
+        resource (``0.5``), or ``{"luts": ..., "ffs": ..., "dsps": ...,
+        "brams": ...}`` with counts or fractions (values up to 1 are
+        fractions of the device).  Default: the whole device when ``fps`` is
+        not given, no limit with ``fps`` (a note says if the estimate does
+        not fit the device).  The throughput is lowered until the estimated
+        resources fit.
     clock_mhz : float, optional
         Clock the throughput is computed at; default: the device's nominal
         clock (200 MHz on 7-series, 300 on UltraScale(+), 350 on Versal).
@@ -253,6 +276,7 @@ def make_plan(model, device=None, fps: float | None = None, clock_mhz: float | N
     if clock <= 0:
         raise ValueError(f"clock_mhz must be positive, got {clock_mhz}.")
 
+    caps = normalize_budget(budget, dev)
     fixed = {n: dict(k) for n, k in (fixed or {}).items()}
     if keep is not None:
         for n, k in edits(model, keep, name=name).items():
@@ -266,7 +290,7 @@ def make_plan(model, device=None, fps: float | None = None, clock_mhz: float | N
     else:
         ir = from_qonnx(model, name=name, thresholds=thr or "auto")
 
-    plan = Plan(ir.name, dev, {"fps": float(fps) if fps else None, "clock_mhz": clock})
+    plan = Plan(ir.name, dev, {"fps": float(fps) if fps else None, "clock_mhz": clock, "budget": caps})
     for node in ir.nodes:
         if node.op_type not in KNOBS:
             continue
@@ -290,7 +314,11 @@ def make_plan(model, device=None, fps: float | None = None, clock_mhz: float | N
         raise ValueError(f"Fixed knobs for {unknown}, which are not stages with knobs of '{ir.name}' "
                          f"({list(plan.nodes)}).")
 
-    _fold_for_throughput(ir, plan, {n for n, k in fixed.items() if "fold" in k})
+    fixed_fold = {n for n, k in fixed.items() if "fold" in k}
+    _fold_for_throughput(ir, plan, fixed_fold)
+    limit = caps if caps else (None if fps else device_caps(dev))
+    if limit:
+        _fold_for_resources(ir, plan, fixed_fold, limit)
     _estimate(ir, plan)
     return plan
 
@@ -301,11 +329,13 @@ def edits(model, plan, name: str | None = None) -> dict:
     changes, ``{stage_name: {knob: value}}``."""
     plan = plan if isinstance(plan, Plan) else Plan.load(plan)
     obj = plan.objective
-    base = make_plan(model, plan.device, obj.get("fps"), obj.get("clock_mhz"), name=name)
+    base = make_plan(model, plan.device, obj.get("fps"), obj.get("clock_mhz"), name=name,
+                     budget=obj.get("budget"))
     thr = {n: {"thresholds": k["thresholds"]} for n, k in plan.nodes.items()
            if n in base.nodes and "thresholds" in k and k["thresholds"] != base.nodes[n].get("thresholds")}
     if thr:     # the thresholds choice changes the stage, so compare the rest against that
-        base = make_plan(model, plan.device, obj.get("fps"), obj.get("clock_mhz"), fixed=thr, name=name)
+        base = make_plan(model, plan.device, obj.get("fps"), obj.get("clock_mhz"), fixed=thr, name=name,
+                         budget=obj.get("budget"))
     out = {n: dict(k) for n, k in thr.items()}
     for n, knobs in plan.nodes.items():
         if n not in base.nodes:
@@ -371,39 +401,95 @@ def _stage_clocks(node, fold=None) -> int:
     return int(beats)
 
 
+def _clock_floor(ir: IRGraph, plan: Plan, fixed_fold: set):
+    """(clocks, node) of the slowest stage that folding cannot speed up."""
+    def cost(n):
+        return _stage_clocks(n, plan.fold_of(n.name) if n.name in fixed_fold else None)
+    slow = max(ir.nodes, key=cost)
+    return cost(slow), slow
+
+
 def _fold_for_throughput(ir: IRGraph, plan: Plan, fixed_fold: set) -> None:
     fps = plan.objective["fps"]
     if fps is None:
         return
     budget = int(plan.objective["clock_mhz"] * 1e6 // fps)
-    floor = max(_stage_clocks(n, plan.fold_of(n.name) if n.name in fixed_fold else None)
-                for n in ir.nodes)
+    floor, slow = _clock_floor(ir, plan, fixed_fold)
     if floor > budget:
-        slow = max(ir.nodes, key=lambda n: _stage_clocks(n, plan.fold_of(n.name)
-                                                          if n.name in fixed_fold else None))
         plan.notes.append(f"target {fps:,.0f}/s not reachable at {plan.objective['clock_mhz']:g} MHz: "
                           f"'{slow.name}' needs {floor:,} clocks per inference (budget {budget:,}); "
                           f"the other stages are balanced to it.")
         budget = floor
+    _fold_to(ir, plan, fixed_fold, budget)
+
+
+def _fold_to(ir: IRGraph, plan: Plan, fixed_fold: set, budget: int | None) -> None:
+    """Fold every free linear stage to the fewest multipliers that take at
+    most *budget* clocks per inference (``None``: fully parallel)."""
     for node in ir.nodes:
         if node.op_type != "linear" or node.name in fixed_fold:
             continue
         out_f, in_f = (int(d) for d in node.attrs["weight"].shape)
-        per_beat = budget // max(node.in_pixels, node.out_pixels)
         best = (out_f, in_f)
-        for pe in _divisors(out_f):
-            for simd in _divisors(in_f):
-                if (out_f // pe) * (in_f // simd) > per_beat:
-                    continue
-                # fewest multipliers; then fewer PEs (one requantiser per PE)
-                if (pe * simd, pe) < (best[0] * best[1], best[0]):
-                    best = (pe, simd)
+        if budget is not None:
+            per_beat = budget // max(node.in_pixels, node.out_pixels)
+            for pe in _divisors(out_f):
+                for simd in _divisors(in_f):
+                    if (out_f // pe) * (in_f // simd) > per_beat:
+                        continue
+                    # fewest multipliers; then fewer PEs (one requantiser per PE)
+                    if (pe * simd, pe) < (best[0] * best[1], best[0]):
+                        best = (pe, simd)
         plan.nodes[node.name]["fold"] = list(best)
 
 
+def _fold_for_resources(ir: IRGraph, plan: Plan, fixed_fold: set, caps: dict) -> None:
+    """Lower the throughput until the estimated resources fit *caps*: the
+    smallest clocks-per-inference budget whose plan fits (binary search over
+    the budgets the folds can reach)."""
+    from digitalify.cost import estimate_resources
+
+    def fits() -> bool:
+        tot = estimate_resources(ir, plan)["total"]
+        return all(tot[r] <= cap for r, cap in caps.items())
+
+    if fits():
+        return
+    floor, _ = _clock_floor(ir, plan, fixed_fold)
+    current = max(_stage_clocks(n, plan.fold_of(n.name)) for n in ir.nodes)
+    cands = {floor}
+    for node in ir.nodes:
+        if node.op_type == "linear" and node.name not in fixed_fold:
+            out_f, in_f = (int(d) for d in node.attrs["weight"].shape)
+            beats = max(node.in_pixels, node.out_pixels)
+            cands |= {beats * (out_f // pe) * (in_f // simd)
+                      for pe in _divisors(out_f) for simd in _divisors(in_f)}
+    cands = sorted(c for c in cands if c > current and c >= floor)
+    lo, hi, found = 0, len(cands) - 1, None
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        _fold_to(ir, plan, fixed_fold, cands[mid])
+        if fits():
+            found, hi = cands[mid], mid - 1
+        else:
+            lo = mid + 1
+    clock = plan.objective["clock_mhz"]
+    what = "the budget " + budget_text(caps) if plan.objective.get("budget") else "the device"
+    if found is None:
+        if cands:
+            _fold_to(ir, plan, fixed_fold, cands[-1])
+        return                           # _estimate notes that it does not fit
+    _fold_to(ir, plan, fixed_fold, found)
+    fps = plan.objective.get("fps")
+    if fps:
+        plan.notes.append(f"target {fps:,.0f}/s lowered to {clock * 1e6 / found:,.0f}/s to fit {what}.")
+
+
 def _estimate(ir: IRGraph, plan: Plan) -> None:
+    from digitalify.cost import RESOURCES, estimate_resources
     from digitalify.operators.registry import OPERATOR_REGISTRY
 
+    res = estimate_resources(ir, plan)
     clock = plan.objective["clock_mhz"]
     worst, latency, mults = None, 0, 0
     for node in ir.nodes:
@@ -421,14 +507,75 @@ def _estimate(ir: IRGraph, plan: Plan) -> None:
                 est["multipliers"] = fold[0] * fold[1]
                 est["parallel"] = tuple(fold) == (out_f, in_f)
                 mults += est["multipliers"]
+            est.update(res["stages"][node.name])
             plan.nodes[node.name]["estimate"] = est
     fps = clock * 1e6 / worst[1]
+    total = res["total"]
+    caps = device_caps(plan.device)
     plan.estimate = {"clocks_per_inference": worst[1], "fps": round(fps, 1), "bottleneck": worst[0],
-                     "latency_clocks": latency, "multipliers": mults}
+                     "latency_clocks": latency, "multipliers": mults, "resources": total,
+                     "utilization": {r: round(100 * total[r] / caps[r], 1) if caps[r] else None
+                                     for r in RESOURCES}}
+    limit = plan.objective.get("budget") or caps
+    over = [r for r in RESOURCES if r in limit and total[r] > limit[r]]
+    if over:
+        what = "the budget" if plan.objective.get("budget") else "the device"
+        plan.notes.append("estimated " + ", ".join(f"{r} {total[r]:,.0f} > {limit[r]:,.0f}" for r in over)
+                          + f": the network does not fit {what} (lower the target or fold more stages).")
     target = plan.objective.get("fps")
     if target and fps < target * (1 - 1e-9) and not any(n.startswith("target") for n in plan.notes):
         plan.notes.append(f"target {target:,.0f}/s missed: {fps:,.0f}/s with these knobs "
                           f"(bottleneck '{worst[0]}').")
+
+
+# ---------------------------------------------------------------------------
+# Resource budgets
+# ---------------------------------------------------------------------------
+
+_DEVICE_FIELD = {"luts": "luts", "ffs": "ffs", "dsps": "dsps", "brams": "brams"}
+
+
+def device_caps(dev: Device) -> dict:
+    """Resources of *dev*: ``{"luts", "ffs", "dsps", "brams"}``."""
+    return {r: float(getattr(dev, f)) for r, f in _DEVICE_FIELD.items()}
+
+
+def normalize_budget(budget, dev: Device) -> dict | None:
+    """``0.5`` / ``{"luts": 0.5, "dsps": 100}`` → absolute ``{resource: count}``."""
+    if budget is None:
+        return None
+    caps = device_caps(dev)
+    if isinstance(budget, (int, float)):
+        budget = {r: float(budget) for r in caps}
+    if not isinstance(budget, dict):
+        raise ValueError(f"budget must be a fraction of the device or a dict, got {budget!r}.")
+    out = {}
+    for r, v in budget.items():
+        key = {"lut": "luts", "ff": "ffs", "flip_flops": "ffs", "dsp": "dsps", "bram": "brams"}.get(r, r)
+        if key not in caps:
+            raise ValueError(f"Unknown resource '{r}' in budget; valid: {list(caps)}.")
+        v = float(v)
+        if v < 0:
+            raise ValueError(f"budget for {key} must not be negative, got {v}.")
+        out[key] = round(v * caps[key], 1) if 0 < v <= 1 else v
+    return out
+
+
+def budget_text(caps: dict) -> str:
+    return ", ".join(f"{v:,.0f} {r}" for r, v in caps.items())
+
+
+def _res(v) -> str:
+    if v is None:
+        return "-"
+    return f"{v:,.0f}" if float(v).is_integer() or v >= 10 else f"{v:g}"
+
+
+def resources_text(estimate: dict, dev: Device) -> str:
+    tot, util = estimate["resources"], estimate.get("utilization") or {}
+    names = {"luts": "LUT", "ffs": "FF", "dsps": "DSP", "brams": "BRAM"}
+    return ", ".join(f"{_res(tot[r])} {names[r]}" + (f" ({util[r]:g}%)" if util.get(r) is not None else "")
+                     for r in names)
 
 
 # ---------------------------------------------------------------------------

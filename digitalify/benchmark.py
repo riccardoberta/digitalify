@@ -172,6 +172,11 @@ class CaseResult:
     def util(self, key: str):
         return ((self.synthesis or {}).get("utilization") or {}).get(key)
 
+    def estimated(self, key: str):
+        """The plan's estimate of a resource (``luts``, ``ffs``, ``dsps``, ``brams``)."""
+        v = (self.estimate.get("resources") or {}).get(key)
+        return round(v) if v is not None and key in ("luts", "ffs") else v
+
 
 @dataclass
 class BenchmarkReport:
@@ -208,8 +213,8 @@ class BenchmarkReport:
 
     # ---- tables ------------------------------------------------------------------------
 
-    COLUMNS = ("case", "family", "weights", "plan", "mults", "verify", "GHDL", "LUT", "FF", "DSP",
-               "BRAM", "Fmax MHz", "inf/s", "synth s")
+    COLUMNS = ("case", "family", "weights", "plan", "mults", "verify", "GHDL", "LUT", "(est)", "FF",
+               "(est)", "DSP", "(est)", "BRAM", "(est)", "Fmax MHz", "inf/s", "synth s")
 
     def rows(self) -> list[tuple]:
         out = []
@@ -224,7 +229,8 @@ class BenchmarkReport:
             out.append((
                 r.name, r.family, f"{r.weights:,}", plan, f"{e.get('multipliers', 0):,}",
                 mark[r.verify_passed], mark[r.simulate_passed],
-                _n(r.util("luts")), _n(r.util("flip_flops")), _n(r.util("dsps")), _n(r.util("brams")),
+                _n(r.util("luts")), _n(r.estimated("luts")), _n(r.util("flip_flops")), _n(r.estimated("ffs")),
+                _n(r.util("dsps")), _n(r.estimated("dsps")), _n(r.util("brams")), _n(r.estimated("brams")),
                 f"{r.fmax_mhz:.0f}" if r.fmax_mhz else "-",
                 f"{fps:,.0f}" if fps else (f"({e['fps']:,.0f})" if e.get("fps") else "-"),
                 f"{(r.synthesis or {}).get('elapsed_sec') or 0:.0f}" if r.synthesis else "-",
@@ -247,8 +253,9 @@ class BenchmarkReport:
                          for r in self.results if r.error)
         return (f"<div><b>Benchmark on {html.escape(self.device)}</b>, clock {self.clock_mhz:g} MHz "
                 f"({self.started})<table><tr>{head}</tr>{body}</table>"
-                f"<p style='font-size:90%'>inf/s: at min(Fmax, clock); in brackets the plan's estimate "
-                f"when not synthesised.</p>{errors}</div>")
+                f"<p style='font-size:90%'>(est): the plan's estimate from the resource model.  "
+                f"inf/s: at min(Fmax, clock); in brackets the plan's estimate when not synthesised."
+                f"</p>{errors}</div>")
 
     def compare(self, other: BenchmarkReport) -> str:
         """Per-case change of LUT, FF, DSP and Fmax against *other* (an

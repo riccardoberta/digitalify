@@ -211,8 +211,52 @@ exceeds the budget, the budget becomes that stage's cost, so the others do
 not spend multipliers on throughput the network cannot reach.
 
 The device profile (`digitalify/device.py`) supplies the DSP multiplier width
-(`mult:K` depth) and the nominal clock; resources are recorded for the cost
-model that will be calibrated against synthesis.  A plan is a plain JSON /
+(`mult:K` depth), the nominal clock and the resources of the part.
+
+A `budget` (a share of the device, or counts per resource) is the other
+objective: the planner binary-searches the clocks-per-inference budget, over
+the values the folds can reach, for the fastest plan whose estimated
+resources fit.  Without `fps` the whole device is the budget, so "maximum
+throughput" means the fastest plan that fits; with `fps` and a budget, the
+target is lowered when it does not fit.
+
+### Resource model
+
+`digitalify/cost.py` estimates LUT, FF, DSP and BRAM per stage from
+structural quantities:
+
+* **Constant products** (fully parallel `linear`): shift-add terms (canonical
+  signed digits of each weight) times the adder width.  With a signed input
+  the adders are sign-extended over the whole sum width; after a ReLU the
+  input is unsigned and they are about half as wide.
+* **Folded `linear`**: the active multiplier lanes, and their weight-ROM
+  bits.  A lane whose weights are all zero is removed by synthesis, which
+  matters for depthwise layers lowered as dense matrices.
+* **Registered bits**: the bits of every pipeline register.
+* **Line buffers and window registers**.
+
+LUTs and FFs are linear in these quantities, with non-negative coefficients
+fitted on Vivado's per-stage utilisation (`report_utilization
+-hierarchical`).  DSPs and block RAMs follow rules read off the same
+syntheses:
+
+* A variable product goes to DSP blocks when the product of the operand
+  widths exceeds 64, with blocks counted from the unsigned port widths
+  (24 × 17 on DSP48E1).  Constant products never do.
+* A line buffer of at least 640 bits goes to block RAM.  Of the `KH - 1`
+  buffers, only the one read into the window register does; the others are
+  LUTRAM.
+* Weight ROMs stay in LUTs, even with a registered read.
+
+`digitalify/calibration.py` synthesises the benchmark networks under several
+plans (parallel, three throughputs, without pipeline registers).  It saves
+the plans with the per-stage utilisation (`benchmarks/calibration/`), so the
+features can change and be refitted without Vivado.  The fitted model of
+each family is `digitalify/cost_models/<family>.json`, with its error
+measured by leaving each network out of the fit in turn.  Families without
+their own calibration use the 7-series model.
+
+A plan is a plain JSON /
 YAML file: the generator validates it against the network (stage names,
 types, divisibility) and recomputes the estimates, so a hand-edited plan is
 safe to build.
@@ -251,7 +295,9 @@ digitalify/
 │   ├── linear.py             fully parallel + folded MVAU
 │   ├── window.py             pad, swg, pool, global_pool, flatten
 │   └── elementwise.py        relu, lut, requant
-├── device.py, planner.py     device profiles; per-stage knobs from a target
+├── device.py, planner.py     device profiles; per-stage knobs from a target / budget
+├── cost.py, cost_models/     resource model (LUT / FF / DSP / BRAM) and its coefficients
+├── calibration.py            syntheses that calibrate the resource model
 ├── backend/vhdl/generator    top level wires valid/ready/data between stages
 └── testing/                  reference model, streaming testbench, CNN builder
 ```
@@ -262,9 +308,11 @@ digitalify/
 * AXI4-Stream / Avalon-ST top-level wrappers.
 * Block-RAM line buffers with synchronous read, for large images (the first
   version uses distributed RAM with asynchronous read).
-* Resource budget as a planning objective (needs the LUT / FF / DSP / BRAM
-  cost model calibrated on a benchmark of networks); timing-driven choice of
-  pipeline registers.
+* Timing-driven choice of pipeline registers.
+* Calibrations of the resource model for UltraScale(+) and Versal (they
+  need Vivado device support for those families).
+* Weight ROMs in block RAM: Vivado keeps the folded weight ROMs in LUTs
+  even with a registered read, which dominates the LUTs of folded MLPs.
 * Bias adder into the DSP input: when a requantisation product follows the
   `acc` register directly (no ReLU), synthesis absorbs that register into the
   DSP and the last tree level plus the bias becomes the critical path (5 ns on
