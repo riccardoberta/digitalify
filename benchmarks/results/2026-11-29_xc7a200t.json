@@ -1,0 +1,1303 @@
+{
+ "device": "xc7a200t",
+ "clock_mhz": 200.0,
+ "started": "2026-11-29 12:09",
+ "digitalify_commit": "bd578fe",
+ "results": [
+  {
+   "name": "jet_mlp",
+   "family": "MLP",
+   "stages": 4,
+   "weights": 4256,
+   "target_fps": null,
+   "plan": {
+    "digitalify_plan": 1,
+    "model": "jet_mlp",
+    "device": "xc7a200t",
+    "objective": {
+     "fps": null,
+     "clock_mhz": 200.0
+    },
+    "nodes": {
+     "linear_0": {
+      "op": "linear",
+      "fold": [
+       64,
+       16
+      ],
+      "pipeline": [
+       "products",
+       "tree",
+       "acc",
+       "mult",
+       "round"
+      ],
+      "thresholds": false,
+      "estimate": {
+       "clocks_per_inference": 1,
+       "latency": 9,
+       "multipliers": 1024,
+       "parallel": true
+      }
+     },
+     "linear_1": {
+      "op": "linear",
+      "fold": [
+       32,
+       64
+      ],
+      "pipeline": [
+       "products",
+       "tree",
+       "acc",
+       "mult",
+       "round"
+      ],
+      "thresholds": false,
+      "estimate": {
+       "clocks_per_inference": 1,
+       "latency": 11,
+       "multipliers": 2048,
+       "parallel": true
+      }
+     },
+     "linear_2": {
+      "op": "linear",
+      "fold": [
+       32,
+       32
+      ],
+      "pipeline": [
+       "products",
+       "tree",
+       "acc",
+       "mult",
+       "round"
+      ],
+      "thresholds": false,
+      "estimate": {
+       "clocks_per_inference": 1,
+       "latency": 10,
+       "multipliers": 1024,
+       "parallel": true
+      }
+     },
+     "linear_3": {
+      "op": "linear",
+      "fold": [
+       5,
+       32
+      ],
+      "pipeline": [
+       "products",
+       "tree",
+       "acc",
+       "mult",
+       "round"
+      ],
+      "thresholds": false,
+      "estimate": {
+       "clocks_per_inference": 1,
+       "latency": 10,
+       "multipliers": 160,
+       "parallel": true
+      }
+     }
+    },
+    "estimate": {
+     "clocks_per_inference": 1,
+     "fps": 200000000.0,
+     "bottleneck": "linear_0",
+     "latency_clocks": 40,
+     "multipliers": 4256
+    },
+    "notes": []
+   },
+   "verify": "[PASSED]  8/8 vectors match QONNX, max error 0 LSB",
+   "verify_passed": true,
+   "simulate": null,
+   "simulate_passed": null,
+   "synthesis": {
+    "utilization": {
+     "luts": 68238,
+     "lut_ram": 3,
+     "flip_flops": 76479,
+     "dsps": 0,
+     "brams": 0.0,
+     "ios": 0,
+     "lut_pct": 50.7,
+     "ff_pct": 28.41,
+     "dsp_pct": 0.0,
+     "bram_pct": 0.0
+    },
+    "timing": {
+     "wns_ns": 0.211,
+     "tns_ns": 0.0,
+     "whs_ns": -0.276,
+     "ths_ns": -595.08,
+     "timing_met": true,
+     "clock_period_ns": 5.0,
+     "fmax_mhz": 208.81
+    },
+    "power": {
+     "total_power_w": 3.731,
+     "dynamic_power_w": 3.587,
+     "static_power_w": 0.145,
+     "junction_temp_c": 37.4,
+     "confidence": "Medium"
+    },
+    "elapsed_sec": 369.3391132999677,
+    "board": "nexys_video",
+    "job_id": "2c346a19-17fa-4066-b102-c44eb5910fee"
+   },
+   "error": null,
+   "seconds": 0.4
+  },
+  {
+   "name": "lowbit_mlp",
+   "family": "MLP",
+   "stages": 3,
+   "weights": 6464,
+   "target_fps": null,
+   "plan": {
+    "digitalify_plan": 1,
+    "model": "lowbit_mlp",
+    "device": "xc7a200t",
+    "objective": {
+     "fps": null,
+     "clock_mhz": 200.0
+    },
+    "nodes": {
+     "linear_0": {
+      "op": "linear",
+      "fold": [
+       64,
+       64
+      ],
+      "pipeline": [
+       "products",
+       "tree",
+       "acc",
+       "mult"
+      ],
+      "thresholds": true,
+      "estimate": {
+       "clocks_per_inference": 1,
+       "latency": 10,
+       "multipliers": 4096,
+       "parallel": true
+      }
+     },
+     "linear_1": {
+      "op": "linear",
+      "fold": [
+       32,
+       64
+      ],
+      "pipeline": [
+       "products",
+       "tree",
+       "acc",
+       "mult"
+      ],
+      "thresholds": true,
+      "estimate": {
+       "clocks_per_inference": 1,
+       "latency": 10,
+       "multipliers": 2048,
+       "parallel": true
+      }
+     },
+     "linear_2": {
+      "op": "linear",
+      "fold": [
+       10,
+       32
+      ],
+      "pipeline": [
+       "products",
+       "tree",
+       "acc",
+       "mult"
+      ],
+      "thresholds": true,
+      "estimate": {
+       "clocks_per_inference": 1,
+       "latency": 9,
+       "multipliers": 320,
+       "parallel": true
+      }
+     }
+    },
+    "estimate": {
+     "clocks_per_inference": 1,
+     "fps": 200000000.0,
+     "bottleneck": "linear_0",
+     "latency_clocks": 29,
+     "multipliers": 6464
+    },
+    "notes": []
+   },
+   "verify": "[PASSED]  8/8 vectors match QONNX, max error 0 LSB",
+   "verify_passed": true,
+   "simulate": null,
+   "simulate_passed": null,
+   "synthesis": {
+    "utilization": {
+     "luts": 19466,
+     "lut_ram": 11,
+     "flip_flops": 28015,
+     "dsps": 0,
+     "brams": 0.0,
+     "ios": 0,
+     "lut_pct": 14.46,
+     "ff_pct": 10.41,
+     "dsp_pct": 0.0,
+     "bram_pct": 0.0
+    },
+    "timing": {
+     "wns_ns": 1.873,
+     "tns_ns": 0.0,
+     "whs_ns": -0.276,
+     "ths_ns": -318.941,
+     "timing_met": true,
+     "clock_period_ns": 5.0,
+     "fmax_mhz": 319.8
+    },
+    "power": {
+     "total_power_w": 1.205,
+     "dynamic_power_w": 1.077,
+     "static_power_w": 0.128,
+     "junction_temp_c": 29.0,
+     "confidence": "Medium"
+    },
+    "elapsed_sec": 166.00205360003747,
+    "board": "nexys_video",
+    "job_id": "71e35525-4e06-494f-873c-3a4c783133db"
+   },
+   "error": null,
+   "seconds": 0.2
+  },
+  {
+   "name": "anomaly_ae",
+   "family": "Autoencoder",
+   "stages": 6,
+   "weights": 20992,
+   "target_fps": 1000000.0,
+   "plan": {
+    "digitalify_plan": 1,
+    "model": "anomaly_ae",
+    "device": "xc7a200t",
+    "objective": {
+     "fps": 1000000.0,
+     "clock_mhz": 200.0
+    },
+    "nodes": {
+     "linear_0": {
+      "op": "linear",
+      "fold": [
+       1,
+       64
+      ],
+      "pipeline": [
+       "products",
+       "tree",
+       "acc",
+       "mult",
+       "round"
+      ],
+      "thresholds": false,
+      "estimate": {
+       "clocks_per_inference": 128,
+       "latency": 141,
+       "multipliers": 64,
+       "parallel": false
+      }
+     },
+     "linear_1": {
+      "op": "linear",
+      "fold": [
+       1,
+       16
+      ],
+      "pipeline": [
+       "products",
+       "tree",
+       "acc",
+       "mult",
+       "round"
+      ],
+      "thresholds": false,
+      "estimate": {
+       "clocks_per_inference": 128,
+       "latency": 139,
+       "multipliers": 16,
+       "parallel": false
+      }
+     },
+     "linear_2": {
+      "op": "linear",
+      "fold": [
+       1,
+       2
+      ],
+      "pipeline": [
+       "products",
+       "tree",
+       "acc",
+       "mult",
+       "round"
+      ],
+      "thresholds": false,
+      "estimate": {
+       "clocks_per_inference": 128,
+       "latency": 136,
+       "multipliers": 2,
+       "parallel": false
+      }
+     },
+     "linear_3": {
+      "op": "linear",
+      "fold": [
+       1,
+       2
+      ],
+      "pipeline": [
+       "products",
+       "tree",
+       "acc",
+       "mult",
+       "round"
+      ],
+      "thresholds": false,
+      "estimate": {
+       "clocks_per_inference": 128,
+       "latency": 136,
+       "multipliers": 2,
+       "parallel": false
+      }
+     },
+     "linear_4": {
+      "op": "linear",
+      "fold": [
+       1,
+       16
+      ],
+      "pipeline": [
+       "products",
+       "tree",
+       "acc",
+       "mult",
+       "round"
+      ],
+      "thresholds": false,
+      "estimate": {
+       "clocks_per_inference": 128,
+       "latency": 139,
+       "multipliers": 16,
+       "parallel": false
+      }
+     },
+     "linear_5": {
+      "op": "linear",
+      "fold": [
+       1,
+       64
+      ],
+      "pipeline": [
+       "products",
+       "tree",
+       "acc",
+       "mult",
+       "round"
+      ],
+      "thresholds": false,
+      "estimate": {
+       "clocks_per_inference": 128,
+       "latency": 141,
+       "multipliers": 64,
+       "parallel": false
+      }
+     }
+    },
+    "estimate": {
+     "clocks_per_inference": 128,
+     "fps": 1562500.0,
+     "bottleneck": "linear_0",
+     "latency_clocks": 832,
+     "multipliers": 164
+    },
+    "notes": []
+   },
+   "verify": "[PASSED]  8/8 vectors match QONNX, max error 0 LSB",
+   "verify_passed": true,
+   "simulate": null,
+   "simulate_passed": null,
+   "synthesis": {
+    "utilization": {
+     "luts": 16855,
+     "lut_ram": 71,
+     "flip_flops": 18640,
+     "dsps": 0,
+     "brams": 0.0,
+     "ios": 0,
+     "lut_pct": 12.52,
+     "ff_pct": 6.92,
+     "dsp_pct": 0.0,
+     "bram_pct": 0.0
+    },
+    "timing": {
+     "wns_ns": -0.1,
+     "tns_ns": -23.034,
+     "whs_ns": -0.253,
+     "ths_ns": -255.44,
+     "timing_met": false,
+     "clock_period_ns": 5.0,
+     "fmax_mhz": 196.08
+    },
+    "power": {
+     "total_power_w": 0.867,
+     "dynamic_power_w": 0.741,
+     "static_power_w": 0.126,
+     "junction_temp_c": 27.9,
+     "confidence": "Medium"
+    },
+    "elapsed_sec": 123.03329069993924,
+    "board": "nexys_video",
+    "job_id": "cdb1186f-564a-4b38-9ad6-d15a5777c7e6"
+   },
+   "error": null,
+   "seconds": 0.4
+  },
+  {
+   "name": "mnist_cnn",
+   "family": "CNN",
+   "stages": 10,
+   "weights": 5224,
+   "target_fps": 20000,
+   "plan": {
+    "digitalify_plan": 1,
+    "model": "main_graph",
+    "device": "xc7a200t",
+    "objective": {
+     "fps": 20000.0,
+     "clock_mhz": 200.0
+    },
+    "nodes": {
+     "linear_0": {
+      "op": "linear",
+      "fold": [
+       2,
+       3
+      ],
+      "pipeline": [
+       "products",
+       "tree",
+       "acc",
+       "mult"
+      ],
+      "thresholds": true,
+      "estimate": {
+       "clocks_per_inference": 8112,
+       "latency": 20,
+       "multipliers": 6,
+       "parallel": false
+      }
+     },
+     "pool_0": {
+      "op": "pool",
+      "pipeline": [
+       "pool"
+      ],
+      "estimate": {
+       "clocks_per_inference": 169,
+       "latency": 3
+      }
+     },
+     "linear_1": {
+      "op": "linear",
+      "fold": [
+       2,
+       8
+      ],
+      "pipeline": [
+       "products",
+       "tree",
+       "acc",
+       "mult"
+      ],
+      "thresholds": true,
+      "estimate": {
+       "clocks_per_inference": 8712,
+       "latency": 81,
+       "multipliers": 16,
+       "parallel": false
+      }
+     },
+     "pool_1": {
+      "op": "pool",
+      "pipeline": [
+       "pool"
+      ],
+      "estimate": {
+       "clocks_per_inference": 25,
+       "latency": 3
+      }
+     },
+     "linear_2": {
+      "op": "linear",
+      "fold": [
+       1,
+       1
+      ],
+      "pipeline": [
+       "products",
+       "tree",
+       "acc",
+       "mult:3",
+       "round"
+      ],
+      "thresholds": false,
+      "estimate": {
+       "clocks_per_inference": 4000,
+       "latency": 4010,
+       "multipliers": 1,
+       "parallel": false
+      }
+     }
+    },
+    "estimate": {
+     "clocks_per_inference": 8712,
+     "fps": 22956.8,
+     "bottleneck": "linear_1",
+     "latency_clocks": 4151,
+     "multipliers": 23
+    },
+    "notes": []
+   },
+   "verify": "[PASSED]  8/8 vectors match QONNX, max error 3.84e-06 LSB  (approximate requantisation, rounded bias)",
+   "verify_passed": true,
+   "simulate": null,
+   "simulate_passed": null,
+   "synthesis": {
+    "utilization": {
+     "luts": 4756,
+     "lut_ram": 107,
+     "flip_flops": 12713,
+     "dsps": 4,
+     "brams": 1.5,
+     "ios": 0,
+     "lut_pct": 3.53,
+     "ff_pct": 4.72,
+     "dsp_pct": 0.54,
+     "bram_pct": 0.41
+    },
+    "timing": {
+     "wns_ns": 0.097,
+     "tns_ns": 0.0,
+     "whs_ns": -0.372,
+     "ths_ns": -15.122,
+     "timing_met": true,
+     "clock_period_ns": 5.0,
+     "fmax_mhz": 203.96
+    },
+    "power": {
+     "total_power_w": 0.302,
+     "dynamic_power_w": 0.179,
+     "static_power_w": 0.123,
+     "junction_temp_c": 26.0,
+     "confidence": "Medium"
+    },
+    "elapsed_sec": 81.6841860000277,
+    "board": "nexys_video",
+    "job_id": "cb68190b-b795-4c47-91cb-973c1971476f"
+   },
+   "error": null,
+   "seconds": 0.2
+  },
+  {
+   "name": "cifar_cnn",
+   "family": "CNN",
+   "stages": 15,
+   "weights": 14576,
+   "target_fps": 10000,
+   "plan": {
+    "digitalify_plan": 1,
+    "model": "cifar_cnn",
+    "device": "xc7a200t",
+    "objective": {
+     "fps": 10000.0,
+     "clock_mhz": 200.0
+    },
+    "nodes": {
+     "linear_0": {
+      "op": "linear",
+      "fold": [
+       8,
+       3
+      ],
+      "pipeline": [
+       "products",
+       "tree",
+       "acc",
+       "mult",
+       "round"
+      ],
+      "thresholds": false,
+      "estimate": {
+       "clocks_per_inference": 18432,
+       "latency": 27,
+       "multipliers": 24,
+       "parallel": false
+      }
+     },
+     "pool_0": {
+      "op": "pool",
+      "pipeline": [
+       "pool"
+      ],
+      "estimate": {
+       "clocks_per_inference": 256,
+       "latency": 3
+      }
+     },
+     "linear_1": {
+      "op": "linear",
+      "fold": [
+       4,
+       16
+      ],
+      "pipeline": [
+       "products",
+       "tree",
+       "acc",
+       "mult",
+       "round"
+      ],
+      "thresholds": false,
+      "estimate": {
+       "clocks_per_inference": 18432,
+       "latency": 83,
+       "multipliers": 64,
+       "parallel": false
+      }
+     },
+     "pool_1": {
+      "op": "pool",
+      "pipeline": [
+       "pool"
+      ],
+      "estimate": {
+       "clocks_per_inference": 64,
+       "latency": 3
+      }
+     },
+     "linear_2": {
+      "op": "linear",
+      "fold": [
+       1,
+       32
+      ],
+      "pipeline": [
+       "products",
+       "tree",
+       "acc",
+       "mult",
+       "round"
+      ],
+      "thresholds": false,
+      "estimate": {
+       "clocks_per_inference": 18432,
+       "latency": 300,
+       "multipliers": 32,
+       "parallel": false
+      }
+     },
+     "linear_3": {
+      "op": "linear",
+      "fold": [
+       1,
+       1
+      ],
+      "pipeline": [
+       "products",
+       "tree",
+       "acc",
+       "mult",
+       "round"
+      ],
+      "thresholds": false,
+      "estimate": {
+       "clocks_per_inference": 320,
+       "latency": 328,
+       "multipliers": 1,
+       "parallel": false
+      }
+     }
+    },
+    "estimate": {
+     "clocks_per_inference": 18432,
+     "fps": 10850.7,
+     "bottleneck": "linear_0",
+     "latency_clocks": 825,
+     "multipliers": 121
+    },
+    "notes": []
+   },
+   "verify": "[PASSED]  8/8 vectors match QONNX, max error 0 LSB",
+   "verify_passed": true,
+   "simulate": null,
+   "simulate_passed": null,
+   "synthesis": {
+    "utilization": {
+     "luts": 10483,
+     "lut_ram": 334,
+     "flip_flops": 18893,
+     "dsps": 0,
+     "brams": 6.5,
+     "ios": 0,
+     "lut_pct": 7.79,
+     "ff_pct": 7.02,
+     "dsp_pct": 0.0,
+     "bram_pct": 1.78
+    },
+    "timing": {
+     "wns_ns": 0.097,
+     "tns_ns": 0.0,
+     "whs_ns": -0.276,
+     "ths_ns": -20.104,
+     "timing_met": true,
+     "clock_period_ns": 5.0,
+     "fmax_mhz": 203.96
+    },
+    "power": {
+     "total_power_w": 0.626,
+     "dynamic_power_w": 0.501,
+     "static_power_w": 0.125,
+     "junction_temp_c": 27.1,
+     "confidence": "Medium"
+    },
+    "elapsed_sec": 120.62400989991147,
+    "board": "nexys_video",
+    "job_id": "82e10ce7-b827-44fd-b341-df8c0e733be8"
+   },
+   "error": null,
+   "seconds": 0.3
+  },
+  {
+   "name": "mobilenet_tiny",
+   "family": "Depthwise CNN",
+   "stages": 13,
+   "weights": 4056,
+   "target_fps": 50000,
+   "plan": {
+    "digitalify_plan": 1,
+    "model": "mobilenet_tiny",
+    "device": "xc7a200t",
+    "objective": {
+     "fps": 50000.0,
+     "clock_mhz": 200.0
+    },
+    "nodes": {
+     "linear_0": {
+      "op": "linear",
+      "fold": [
+       2,
+       9
+      ],
+      "pipeline": [
+       "products",
+       "tree",
+       "acc",
+       "mult",
+       "round"
+      ],
+      "thresholds": false,
+      "estimate": {
+       "clocks_per_inference": 3072,
+       "latency": 23,
+       "multipliers": 18,
+       "parallel": false
+      }
+     },
+     "linear_1": {
+      "op": "linear",
+      "fold": [
+       2,
+       24
+      ],
+      "pipeline": [
+       "products",
+       "tree",
+       "acc",
+       "mult:3",
+       "round"
+      ],
+      "thresholds": false,
+      "estimate": {
+       "clocks_per_inference": 3072,
+       "latency": 26,
+       "multipliers": 48,
+       "parallel": false
+      }
+     },
+     "linear_2": {
+      "op": "linear",
+      "fold": [
+       2,
+       8
+      ],
+      "pipeline": [
+       "products",
+       "tree",
+       "acc",
+       "mult",
+       "round"
+      ],
+      "thresholds": false,
+      "estimate": {
+       "clocks_per_inference": 2048,
+       "latency": 18,
+       "multipliers": 16,
+       "parallel": false
+      }
+     },
+     "linear_3": {
+      "op": "linear",
+      "fold": [
+       1,
+       48
+      ],
+      "pipeline": [
+       "products",
+       "tree",
+       "acc",
+       "mult:3",
+       "round"
+      ],
+      "thresholds": false,
+      "estimate": {
+       "clocks_per_inference": 3072,
+       "latency": 63,
+       "multipliers": 48,
+       "parallel": false
+      }
+     },
+     "linear_4": {
+      "op": "linear",
+      "fold": [
+       1,
+       16
+      ],
+      "pipeline": [
+       "products",
+       "tree",
+       "acc",
+       "mult",
+       "round"
+      ],
+      "thresholds": false,
+      "estimate": {
+       "clocks_per_inference": 2048,
+       "latency": 43,
+       "multipliers": 16,
+       "parallel": false
+      }
+     },
+     "linear_5": {
+      "op": "linear",
+      "fold": [
+       1,
+       1
+      ],
+      "pipeline": [
+       "products",
+       "tree",
+       "acc",
+       "mult",
+       "round"
+      ],
+      "thresholds": false,
+      "estimate": {
+       "clocks_per_inference": 320,
+       "latency": 328,
+       "multipliers": 1,
+       "parallel": false
+      }
+     }
+    },
+    "estimate": {
+     "clocks_per_inference": 3072,
+     "fps": 65104.2,
+     "bottleneck": "linear_0",
+     "latency_clocks": 578,
+     "multipliers": 147
+    },
+    "notes": []
+   },
+   "verify": "[PASSED]  8/8 vectors match QONNX, max error 0 LSB  (rounded bias)",
+   "verify_passed": true,
+   "simulate": null,
+   "simulate_passed": null,
+   "synthesis": {
+    "utilization": {
+     "luts": 11089,
+     "lut_ram": 390,
+     "flip_flops": 16325,
+     "dsps": 7,
+     "brams": 3.0,
+     "ios": 0,
+     "lut_pct": 8.24,
+     "ff_pct": 6.06,
+     "dsp_pct": 0.95,
+     "bram_pct": 0.82
+    },
+    "timing": {
+     "wns_ns": -0.304,
+     "tns_ns": -20.671,
+     "whs_ns": -0.276,
+     "ths_ns": -25.086,
+     "timing_met": false,
+     "clock_period_ns": 5.0,
+     "fmax_mhz": 188.54
+    },
+    "power": {
+     "total_power_w": 0.646,
+     "dynamic_power_w": 0.521,
+     "static_power_w": 0.125,
+     "junction_temp_c": 27.1,
+     "confidence": "Medium"
+    },
+    "elapsed_sec": 85.09727959998418,
+    "board": "nexys_video",
+    "job_id": "7b5d40f2-78c8-44fe-b006-77e40699455a"
+   },
+   "error": null,
+   "seconds": 0.4
+  },
+  {
+   "name": "kws_1d",
+   "family": "1-D CNN",
+   "stages": 14,
+   "weights": 8512,
+   "target_fps": 100000,
+   "plan": {
+    "digitalify_plan": 1,
+    "model": "kws_1d",
+    "device": "xc7a200t",
+    "objective": {
+     "fps": 100000.0,
+     "clock_mhz": 200.0
+    },
+    "nodes": {
+     "linear_0": {
+      "op": "linear",
+      "fold": [
+       4,
+       6
+      ],
+      "pipeline": [
+       "products",
+       "tree",
+       "acc",
+       "mult",
+       "round"
+      ],
+      "thresholds": false,
+      "estimate": {
+       "clocks_per_inference": 1960,
+       "latency": 50,
+       "multipliers": 24,
+       "parallel": false
+      }
+     },
+     "linear_1": {
+      "op": "linear",
+      "fold": [
+       1,
+       96
+      ],
+      "pipeline": [
+       "products",
+       "tree",
+       "acc",
+       "mult",
+       "round"
+      ],
+      "thresholds": false,
+      "estimate": {
+       "clocks_per_inference": 1568,
+       "latency": 46,
+       "multipliers": 96,
+       "parallel": false
+      }
+     },
+     "linear_2": {
+      "op": "linear",
+      "fold": [
+       1,
+       32
+      ],
+      "pipeline": [
+       "products",
+       "tree",
+       "acc",
+       "mult",
+       "round"
+      ],
+      "thresholds": false,
+      "estimate": {
+       "clocks_per_inference": 1568,
+       "latency": 44,
+       "multipliers": 32,
+       "parallel": false
+      }
+     },
+     "pool_0": {
+      "op": "pool",
+      "pipeline": [],
+      "estimate": {
+       "clocks_per_inference": 24,
+       "latency": 2
+      }
+     },
+     "linear_3": {
+      "op": "linear",
+      "fold": [
+       1,
+       48
+      ],
+      "pipeline": [
+       "products",
+       "tree",
+       "acc",
+       "mult",
+       "round"
+      ],
+      "thresholds": false,
+      "estimate": {
+       "clocks_per_inference": 1536,
+       "latency": 77,
+       "multipliers": 48,
+       "parallel": false
+      }
+     },
+     "linear_4": {
+      "op": "linear",
+      "fold": [
+       1,
+       1
+      ],
+      "pipeline": [
+       "products",
+       "tree",
+       "acc",
+       "mult:3",
+       "round"
+      ],
+      "thresholds": false,
+      "estimate": {
+       "clocks_per_inference": 384,
+       "latency": 394,
+       "multipliers": 1,
+       "parallel": false
+      }
+     }
+    },
+    "estimate": {
+     "clocks_per_inference": 1960,
+     "fps": 102040.8,
+     "bottleneck": "linear_0",
+     "latency_clocks": 652,
+     "multipliers": 201
+    },
+    "notes": []
+   },
+   "verify": "[PASSED]  8/8 vectors match QONNX, max error 0 LSB  (rounded bias)",
+   "verify_passed": true,
+   "simulate": null,
+   "simulate_passed": null,
+   "synthesis": {
+    "utilization": {
+     "luts": 8424,
+     "lut_ram": 60,
+     "flip_flops": 15674,
+     "dsps": 2,
+     "brams": 0.0,
+     "ios": 0,
+     "lut_pct": 6.26,
+     "ff_pct": 5.82,
+     "dsp_pct": 0.27,
+     "bram_pct": 0.0
+    },
+    "timing": {
+     "wns_ns": 0.084,
+     "tns_ns": 0.0,
+     "whs_ns": -0.276,
+     "ths_ns": -36.834,
+     "timing_met": true,
+     "clock_period_ns": 5.0,
+     "fmax_mhz": 203.42
+    },
+    "power": {
+     "total_power_w": 0.533,
+     "dynamic_power_w": 0.409,
+     "static_power_w": 0.124,
+     "junction_temp_c": 26.8,
+     "confidence": "Medium"
+    },
+    "elapsed_sec": 83.14173060003668,
+    "board": "nexys_video",
+    "job_id": "13ef081a-85b7-4d40-bb5b-9334c57af835"
+   },
+   "error": null,
+   "seconds": 0.3
+  },
+  {
+   "name": "lut_cnn",
+   "family": "CNN",
+   "stages": 13,
+   "weights": 5224,
+   "target_fps": 50000,
+   "plan": {
+    "digitalify_plan": 1,
+    "model": "lut_cnn",
+    "device": "xc7a200t",
+    "objective": {
+     "fps": 50000.0,
+     "clock_mhz": 200.0
+    },
+    "nodes": {
+     "linear_0": {
+      "op": "linear",
+      "fold": [
+       2,
+       9
+      ],
+      "pipeline": [
+       "products",
+       "tree",
+       "acc",
+       "mult"
+      ],
+      "thresholds": true,
+      "estimate": {
+       "clocks_per_inference": 2704,
+       "latency": 14,
+       "multipliers": 18,
+       "parallel": false
+      }
+     },
+     "pool_0": {
+      "op": "pool",
+      "pipeline": [
+       "pool"
+      ],
+      "estimate": {
+       "clocks_per_inference": 169,
+       "latency": 3
+      }
+     },
+     "linear_1": {
+      "op": "linear",
+      "fold": [
+       1,
+       36
+      ],
+      "pipeline": [
+       "products",
+       "tree",
+       "acc",
+       "mult"
+      ],
+      "thresholds": true,
+      "estimate": {
+       "clocks_per_inference": 3872,
+       "latency": 44,
+       "multipliers": 36,
+       "parallel": false
+      }
+     },
+     "pool_1": {
+      "op": "pool",
+      "pipeline": [
+       "pool"
+      ],
+      "estimate": {
+       "clocks_per_inference": 25,
+       "latency": 3
+      }
+     },
+     "linear_2": {
+      "op": "linear",
+      "fold": [
+       1,
+       1
+      ],
+      "pipeline": [
+       "products",
+       "tree",
+       "acc",
+       "mult",
+       "round"
+      ],
+      "thresholds": false,
+      "estimate": {
+       "clocks_per_inference": 4000,
+       "latency": 4008,
+       "multipliers": 1,
+       "parallel": false
+      }
+     }
+    },
+    "estimate": {
+     "clocks_per_inference": 4000,
+     "fps": 50000.0,
+     "bottleneck": "linear_2",
+     "latency_clocks": 4112,
+     "multipliers": 55
+    },
+    "notes": []
+   },
+   "verify": "[PASSED]  8/8 vectors match QONNX, max error 0 LSB",
+   "verify_passed": true,
+   "simulate": null,
+   "simulate_passed": null,
+   "synthesis": {
+    "utilization": {
+     "luts": 6231,
+     "lut_ram": 108,
+     "flip_flops": 14092,
+     "dsps": 0,
+     "brams": 1.5,
+     "ios": 0,
+     "lut_pct": 4.63,
+     "ff_pct": 5.23,
+     "dsp_pct": 0.0,
+     "bram_pct": 0.41
+    },
+    "timing": {
+     "wns_ns": -0.054,
+     "tns_ns": -0.054,
+     "whs_ns": -0.372,
+     "ths_ns": -29.507,
+     "timing_met": false,
+     "clock_period_ns": 5.0,
+     "fmax_mhz": 197.86
+    },
+    "power": {
+     "total_power_w": 0.355,
+     "dynamic_power_w": 0.231,
+     "static_power_w": 0.123,
+     "junction_temp_c": 26.2,
+     "confidence": "Medium"
+    },
+    "elapsed_sec": 92.9809236000292,
+    "board": "nexys_video",
+    "job_id": "a4470abd-11c4-4376-b5c8-bbe566a08aad"
+   },
+   "error": null,
+   "seconds": 0.3
+  }
+ ]
+}

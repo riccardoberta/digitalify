@@ -147,6 +147,15 @@ class Plan:
         lines += [f"Note: {n}" for n in self.notes]
         return "\n".join(lines)
 
+    def __repr__(self) -> str:
+        e = self.estimate
+        est = f", {e['fps']:,.0f} inferences/s estimated" if e else ""
+        return f"<Plan '{self.model}' on {self.device.name}: {len(self.nodes)} stages with knobs{est}>"
+
+    def _repr_html_(self) -> str:
+        from digitalify.notebook import plan_html
+        return plan_html(self)
+
     # ---- files ----------------------------------------------------------------
 
     def to_dict(self) -> dict:

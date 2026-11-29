@@ -2,12 +2,10 @@
 
 import json
 
-import onnx
 import pytest
 
 import digitalify
 from digitalify import Plan, get_device
-from digitalify.__main__ import main
 from digitalify.planner import edits
 from digitalify.testing import make_cnn, make_mlp
 
@@ -202,18 +200,44 @@ def test_edited_plan_reports_missed_target(mlp):
     assert any("missed" in n for n in p.notes)
 
 
-# ---- command line -------------------------------------------------------------------
+# ---- notebook interface -------------------------------------------------------------
 
-def test_cli_plan_and_build(mlp, tmp_path, capsys):
-    model = tmp_path / "mlp.onnx"
-    onnx.save(mlp, model)
-    plan = tmp_path / "plan.yaml"
-    assert main(["plan", str(model), "--device", "zcu104", "--fps", "25e6", "--clock", "100",
-                 "-o", str(plan)]) == 0
-    out = capsys.readouterr().out
-    assert "xczu7ev" in out and "Estimate: 4 clocks" in out
-    assert main(["build", str(model), "--plan", str(plan), "-o", str(tmp_path / "vhdl")]) == 0
-    assert (tmp_path / "vhdl" / "mlp_top.vhd").exists()
-    assert main(["build", str(model), "--plan", str(tmp_path / "missing.json")]) == 1
-    assert main(["devices"]) == 0
-    assert "vck190" in capsys.readouterr().out
+def test_plan_renders_as_html(mlp):
+    page = digitalify.plan(mlp, fps=12.5e6, clock_mhz=100)._repr_html_()
+    assert "<table>" in page and "linear_0" in page and "12,500,000 inferences/s" in page
+
+
+def test_editor_updates_plan_from_widgets(thr_mlp, tmp_path):
+    ui = digitalify.interface(thr_mlp, fps=25e6, clock_mhz=100)
+    ws = ui.knob_widgets["linear_0"]
+    ws["fold"].value = (1, 1)                                       # 128 clocks per beat
+    assert ui.plan.fold_of("linear_0") == (1, 1)
+    assert ui.plan.estimate["bottleneck"] == "linear_0" and "missed" in ui.summary_w.value
+    ws["acc"].value = False
+    ws["mult_depth"].value = 2
+    assert "acc" not in ui.plan.nodes["linear_0"]["pipeline"]
+    assert "mult:2" in ui.plan.nodes["linear_0"]["pipeline"]
+    ws["thresholds"].value = False                                  # re-imports the stage
+    assert ui.ir().get_node("linear_0").attrs.get("thresholds") is None
+    assert ui.message_w.value == ""
+    # a new target keeps the hand-made fold and re-plans the rest
+    ui.fps_w.value = 12.5e6
+    plan = ui.replan()
+    assert plan.fold_of("linear_0") == (1, 1) and not plan.nodes["linear_0"]["thresholds"]
+    assert ui.knob_widgets["linear_0"]["fold"].value == (1, 1)
+    files = ui.build()
+    assert "mlp_top.vhd" in files and "-- Plan: xc7a200t" in files["mlp_top.vhd"]
+    ui.save(tmp_path / "p.json")
+    assert Plan.load(tmp_path / "p.json").fold_of("linear_0") == (1, 1)
+
+
+def test_editor_shows_errors_instead_of_raising(mlp):
+    ui = digitalify.interface(mlp)
+    ui.device_w.value = "no_such_fpga"
+    ui._guard(ui.replan)
+    assert "Unknown device" in ui.message_w.value
+
+
+def test_editor_simulates(mlp, ghdl):
+    ui = digitalify.interface(mlp, fps=12.5e6, clock_mhz=100)
+    assert ui.simulate(n_vectors=4, ghdl_path=ghdl).passed

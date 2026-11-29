@@ -123,13 +123,11 @@ p.save("plan.json")                                       # or .yaml; edit it if
 files = digitalify.convert(model, plan="plan.json", output_dir="vhdl_out/")
 ```
 
-or from the command line:
+In Jupyter the same plan opens as an editor: one row of knobs per stage, estimates that update at every change, and buttons to re-plan for another device or target (keeping your edits), build the VHDL, simulate it with GHDL and save the plan:
 
-```bash
-digitalify plan  model.onnx --device kv260 --fps 20000 -o plan.json
-digitalify build model.onnx --plan plan.json -o vhdl_out/
-digitalify plan  model.onnx --device kv260 --fps 40000 --keep plan.json -o plan2.json
-digitalify devices
+```python
+ui = digitalify.interface(model, device="kv260", fps=20_000)
+ui                       # shows the editor; ui.plan is the plan being edited
 ```
 
 What the plan holds:
@@ -146,7 +144,7 @@ How the planner chooses them:
 * **Folding.** Each linear stage gets the fewest multipliers that keep up with `fps` at the clock (by default, the device's nominal clock: 200 MHz on 7-series, 300 on UltraScale(+), 350 on Versal). Ties go to fewer PEs. Without `fps`, every stage is fully parallel. If a stage cannot keep up (a padding stage, or a knob you fixed), the plan says so, and the other stages are balanced to that bottleneck instead of wasting multipliers.
 * **Pipelining.** Every register the stage can use, plus as many product registers as the device's DSP multiplier needs: 25 × 18 on 7-series, 27 × 18 on UltraScale(+), 27 × 24 on Versal.
 * **Thresholds.** The `"auto"` rule of `from_qonnx`.
-* **Your edits.** `keep=` (`--keep`) takes an edited plan. Every knob that differs from what the planner suggests for that plan's own device and target stays fixed, and the rest are re-planned. `fixed={"linear_1": {"fold": (2, 40)}}` does the same from Python.
+* **Your edits.** `keep=` takes an edited plan (the editor's "Re-plan" does this). Every knob that differs from what the planner suggests for that plan's own device and target stays fixed, and the rest are re-planned. `fixed={"linear_1": {"fold": (2, 40)}}` does the same from Python.
 
 The estimates are exact for throughput (clocks per inference in steady state) and latency (clocks without stalls). The resource figure is the multiplier count; a calibrated LUT / FF / DSP / BRAM model is the next step. A plan built for another network, or with a fold that does not divide its layer, is rejected with a message.
 
@@ -330,6 +328,52 @@ Measured on the 16→8→4 MLP (4-bit weights; Artix-7 xc7a200t, out-of-context,
 | `["products", "tree", "acc"]` | 11 | 258 MHz | 2 125 | 1 704 |
 | `True` | 13 | 262 MHz | 2 263 | 1 744 |
 
+## Benchmark
+
+`digitalify.benchmark` is a fixed set of different networks for judging changes to the generator on more than one model. It currently holds:
+
+* a jet-tagging MLP;
+* a 2-bit MLP with threshold activations;
+* an anomaly-detection autoencoder;
+* the MNIST CNN;
+* a CIFAR-shaped CNN;
+* a depthwise-separable CNN;
+* a 1-D keyword-spotting CNN;
+* a CNN with lookup-table activations and BatchNorm.
+
+`run_benchmark` plans every case for a device and the case's throughput target, verifies it against QONNX, simulates it in GHDL and, optionally, synthesises it with Vivado through `vivado_api`. Results go to a JSON file in `benchmarks/results/`, and a run can be compared with an earlier one. See `examples/benchmark.ipynb`.
+
+```python
+from digitalify.benchmark import run_benchmark
+from digitalify.synthesis import VivadoService
+
+report = run_benchmark(device="nexys_video")                      # plan + verify + GHDL
+with VivadoService.local(vivado_path="C:/Xilinx/2025.1/Vivado/bin/vivado.bat") as vivado:
+    report = run_benchmark(synthesize=True, vivado=vivado, save_to="benchmarks/results/run.json")
+report                                                             # table in a notebook
+```
+
+First run, Vivado 2025.1 out-of-context synthesis on an Artix-7 XC7A200T, plans for 200 MHz (`benchmarks/results/2026-11-29_xc7a200t.json`):
+
+| Case | Plan | Multipliers | LUT | FF | DSP | BRAM | Fmax | Inferences/s |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| jet_mlp | parallel | 4,256 | 68,238 | 76,479 | 0 | 0 | 209 MHz | 200 M |
+| lowbit_mlp | parallel, thresholds | 6,464 | 19,466 | 28,015 | 0 | 0 | 320 MHz | 200 M |
+| anomaly_ae | folded, 10⁶/s | 164 | 16,855 | 18,640 | 0 | 0 | 196 MHz | 1.53 M |
+| mnist_cnn | folded, 20 k/s | 23 | 4,756 | 12,713 | 4 | 1.5 | 204 MHz | 23.0 k |
+| cifar_cnn | folded, 10 k/s | 121 | 10,483 | 18,893 | 0 | 6.5 | 204 MHz | 10.9 k |
+| mobilenet_tiny | folded, 50 k/s | 147 | 11,089 | 16,325 | 7 | 3 | 189 MHz | 61.4 k |
+| kws_1d | folded, 100 k/s | 201 | 8,424 | 15,674 | 2 | 0 | 203 MHz | 102 k |
+| lut_cnn | folded, 50 k/s | 55 | 6,231 | 14,092 | 0 | 1.5 | 198 MHz | 49.5 k |
+
+Every case passes verification against QONNX and GHDL simulation. Inferences/s is computed at min(Fmax, 200 MHz). What the table shows:
+
+* Small multipliers go to LUTs, not DSPs.
+* Folded designs keep their weights in LUT ROMs: `anomaly_ae` has 164 multipliers but 17 k LUTs for 21 k six-bit weights. Block RAM for weights is the fix.
+* Three cases miss 200 MHz by up to 6 %.
+
+`VivadoService(url, api_key)` uses a `vivado_api` server running elsewhere, for example one with device support that is not installed locally.
+
 ## Testing
 
 ```bash
@@ -368,7 +412,9 @@ The design is self-contained: no external memory, DMA or boot sequence, and the 
 ```
 digitalify/
 ├── __init__.py               # convert(), simulate(), verify(), plan()
-├── __main__.py               # command line: plan, build, devices
+├── notebook.py               # Jupyter editor: interface(), plan tables
+├── benchmark.py              # suite of networks, run_benchmark(), BenchmarkReport
+├── synthesis.py              # VivadoService: synthesis through vivado_api (local or remote)
 ├── device.py                 # device profiles (DSP width, resources, nominal clock), boards
 ├── planner.py                # Plan: per-stage knobs from a target, JSON / YAML, user edits
 ├── exceptions.py             # UnsupportedOperatorError, QONNXImportError, VHDLGenerationError
@@ -397,7 +443,9 @@ digitalify/
 
 docs/dataflow_design.md       # architecture of the streaming hardware
 tests/                        # pytest suite
-examples/simple_network.ipynb # end-to-end walkthrough
+examples/simple_network.ipynb # end-to-end walkthrough, plan editor
+examples/benchmark.ipynb      # benchmark: run, synthesise, compare
+benchmarks/results/           # saved benchmark runs (JSON)
 vivado_api/                   # REST service for remote Vivado synthesis (below)
 setup.py
 ```

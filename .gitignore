@@ -69,3 +69,6 @@ $RECYCLE.BIN/
 
 # MNIST example data
 examples/mnist/data/
+
+# Files written by the example notebooks
+examples/mlp_qonnx.onnx

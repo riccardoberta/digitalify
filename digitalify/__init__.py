@@ -12,6 +12,12 @@ Quick start
 >>> check  = digitalify.verify("model.onnx")      # integer model vs QONNX
 >>> sim    = digitalify.simulate("model.onnx")    # VHDL vs integer model (GHDL)
 >>> print(check.summary(), sim.summary(), sep="\\n")
+
+From a target instead of hand-picked knobs (in Jupyter):
+
+>>> ui = digitalify.interface("model.onnx", device="kv260", fps=20_000)
+>>> ui            # editor: knobs per stage, estimates, Build / Simulate / Save
+>>> files = digitalify.convert("model.onnx", plan=ui.plan)
 """
 
 from __future__ import annotations
@@ -27,6 +33,7 @@ from digitalify.frontend.qonnx_importer import from_qonnx, load_qonnx
 from digitalify.ir import IntType, IRGraph, IRNode
 from digitalify.planner import Plan, load_plan
 from digitalify.planner import make_plan as plan
+from digitalify.notebook import interface
 from digitalify.verify import VerificationResult, verify
 
 
@@ -158,6 +165,7 @@ def simulate(
 __all__ = [
     "convert",
     "plan",
+    "interface",
     "Plan",
     "load_plan",
     "Device",

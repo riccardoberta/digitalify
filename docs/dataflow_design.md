@@ -270,6 +270,12 @@ digitalify/
   DSP and the last tree level plus the bias becomes the critical path (5 ns on
   the parallel MNIST, 176 MHz).  Registering the last tree level separately
   would fix it.
+* Depthwise convolutions without zero weights.  A grouped convolution is
+  lowered to a dense `linear` whose weight matrix is block-diagonal.  Fully
+  parallel, synthesis drops the zero products; folded, the zeros are stored
+  in the ROM and take multiplier slots, so a folded depthwise layer needs
+  `groups` times more clocks or multipliers than necessary (seen in the
+  `mobilenet_tiny` and `kws_1d` benchmark cases).
 * Padding inside the window generator.  A separate `pad` stage emits
   `Hp·Wp` beats per `H·W` input pixels, so a padded 3×3 convolution on a small
   image runs at `H·W / (Hp·Wp)` of the input rate (64/100 on 8×8).
