@@ -24,7 +24,7 @@ def ir():
 
 def test_lowering(ir):
     assert [n.op_type for n in ir.nodes] == [
-        "swg", "linear", "swg", "pool", "swg", "linear", "swg", "pool", "flatten", "linear"]
+        "swg", "fifo", "linear", "swg", "pool", "swg", "fifo", "linear", "swg", "pool", "flatten", "linear"]
     assert ir.input_stream == (28, 28, 1) and ir.output_stream == (1, 1, 10)
     assert str(ir.input_dtype) == "UINT8" and str(ir.output_dtype) == "INT8"
     # BatchNorm + 4-bit ReLU: threshold activations, no fractional bias bits

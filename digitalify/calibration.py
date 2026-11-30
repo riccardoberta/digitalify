@@ -67,7 +67,14 @@ DEFAULT_RUNS: list[CalibrationRun] = [
     CalibrationRun("mlp_w8"), CalibrationRun("mlp_w8", 5e6),
     CalibrationRun("lowbit_mlp", pipeline=False), CalibrationRun("mlp_w8", pipeline=False),
     CalibrationRun("mlp_w3", pipeline=False), CalibrationRun("cifar_cnn", 10e3, pipeline=False),
+    # branching networks: add / concat joins, branch and smoothing FIFOs
+    CalibrationRun("resnet_tiny", 20e3), CalibrationRun("resnet_tiny", 5e3),
+    CalibrationRun("res_mlp"), CalibrationRun("res_mlp", 5e6),
+    CalibrationRun("inception_tiny", 80e3), CalibrationRun("inception_tiny", 20e3),
 ]
+
+#: The runs added with branching networks (calibrated after the others).
+DAG_RUNS = [r for r in DEFAULT_RUNS if r.case in ("resnet_tiny", "res_mlp", "inception_tiny")]
 
 
 def build_case(case: str):

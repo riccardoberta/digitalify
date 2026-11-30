@@ -25,6 +25,10 @@ BRAM fit (``digitalify.plan(model, device="xc7a35t", budget=0.5)``).
 
 from __future__ import annotations
 
+from digitalify._version import get_version
+
+__version__ = get_version()
+
 from digitalify.backend.vhdl.generator import VHDLGenerator
 from digitalify.device import Device, get_device, list_devices
 from digitalify.exceptions import (
@@ -166,6 +170,7 @@ def simulate(
 
 
 __all__ = [
+    "__version__",
     "convert",
     "plan",
     "interface",

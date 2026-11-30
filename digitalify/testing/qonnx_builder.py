@@ -199,6 +199,12 @@ def make_cnn(
     * ``act``: ``fn`` (ONNX op, e.g. "Sigmoid", "Tanh", "LeakyRelu"), ``bits``,
       ``signed`` (True): activation followed by a Quant.
     * ``quant``: ``bits``, ``signed``, ``scale``: a standalone Quant.
+    * ``block``: two branches from the same tensor joined again: ``body``
+      (list of layers), ``shortcut`` (list of layers; empty = identity),
+      ``merge`` ("add" or "concat"), then ``relu`` and a Quant of ``bits``
+      bits (``scale``: its scale; defaults: ReLU and ``act_bits`` after an
+      add, nothing after a concat).  A residual block, or an inception-like
+      module with ``merge="concat"``; blocks nest.
 
     Scales are powers of two unless BatchNorm or average pooling make the
     arithmetic non-dyadic.
@@ -227,13 +233,9 @@ def make_cnn(
             signed=int(signed), narrow=int(narrow), rounding_mode="ROUND"))
         return out
 
-    shape = list(input_shape)              # (C, *spatial)
-    x = quant("global_in", pow2(), input_bits, input_signed)
-
-    for li, spec in enumerate(layers):
+    def apply(spec, x, shape, out_name=None):
+        """Append one layer; returns the new tensor name and shape."""
         kind = spec["type"]
-        last = li == len(layers) - 1
-        out_name = "global_out" if last else None
         if kind == "conv":
             c_in, nd = shape[0], len(shape) - 1
             c_out, groups = spec["out"], spec.get("groups", 1)
@@ -285,42 +287,72 @@ def make_cnn(
                 "MaxPool" if kind == "maxpool" else "AveragePool", [x], [y], name=f"Pool_{y}",
                 kernel_shape=[k] * nd, strides=[st] * nd, pads=[pd] * (2 * nd)))
             shape = [shape[0]] + [(d + 2 * pd - k) // st + 1 for d in shape[1:]]
-            x = y
+            return y, shape
         elif kind == "gap":
             y = uid("gap")
             nodes.append(helper.make_node("GlobalAveragePool", [x], [y], name=f"GAP_{y}"))
-            shape = [shape[0]] + [1] * (len(shape) - 1)
-            x = y
+            return y, [shape[0]] + [1] * (len(shape) - 1)
         elif kind == "flatten":
             y = uid("flat")
             nodes.append(helper.make_node("Flatten", [x], [y], axis=1, name=f"Flatten_{y}"))
-            shape = [int(np.prod(shape))]
-            x = y
+            return y, [int(np.prod(shape))]
         elif kind == "act":
             y = uid("act")
             attrs = {"alpha": 0.125} if spec["fn"] == "LeakyRelu" else {}
             nodes.append(helper.make_node(spec["fn"], [x], [y], name=f"Act_{y}", **attrs))
-            x = quant(y, pow2(2, 5), spec.get("bits", act_bits), spec.get("signed", True), out=out_name)
-            continue
+            return quant(y, pow2(2, 5), spec.get("bits", act_bits), spec.get("signed", True), out=out_name), shape
         elif kind == "quant":
-            x = quant(x, np.float32(spec.get("scale", pow2(1, 4))), spec.get("bits", act_bits),
-                      spec.get("signed", True), out=out_name)
-            continue
-        else:
-            raise ValueError(f"unknown layer type {kind!r}")
-
-        if kind in ("conv", "linear"):
-            relu = spec.get("relu", True)
+            return quant(x, np.float32(spec.get("scale", pow2(1, 4))), spec.get("bits", act_bits),
+                         spec.get("signed", True), out=out_name), shape
+        elif kind == "block":
+            b, b_shape = x, shape
+            for sub in spec["body"]:
+                b, b_shape = apply(sub, b, b_shape)
+            sc, sc_shape = x, shape
+            for sub in spec.get("shortcut", []):
+                sc, sc_shape = apply(sub, sc, sc_shape)
+            merge = spec.get("merge", "add")
+            y = uid(merge)
+            if merge == "add":
+                if b_shape != sc_shape:
+                    raise ValueError(f"block: body {b_shape} and shortcut {sc_shape} differ")
+                nodes.append(helper.make_node("Add", [b, sc], [y], name=f"Add_{y}"))
+                shape = b_shape
+            elif merge == "concat":
+                nodes.append(helper.make_node("Concat", [b, sc], [y], axis=1, name=f"Concat_{y}"))
+                shape = [b_shape[0] + sc_shape[0]] + b_shape[1:]
+            else:
+                raise ValueError(f"unknown merge {merge!r}")
+            x = y
+            relu = spec.get("relu", merge == "add")
+            bits = spec.get("bits", act_bits if merge == "add" else None)
             if relu:
                 y = uid("relu")
                 nodes.append(helper.make_node("Relu", [x], [y], name=f"Relu_{y}"))
                 x = y
-            bits = spec.get("bits", act_bits)
             if bits is not None:
-                x = quant(x, pow2(1, 4), bits, not relu, out=out_name)
-                continue
-        if last:
-            nodes.append(helper.make_node("Identity", [x], ["global_out"], name="Identity_out"))
+                x = quant(x, np.float32(spec.get("scale", pow2(1, 4))), bits, not relu, out=out_name)
+            return x, shape
+        else:
+            raise ValueError(f"unknown layer type {kind!r}")
+
+        # conv / linear: [ReLU] [Quant]
+        relu = spec.get("relu", True)
+        if relu:
+            y = uid("relu")
+            nodes.append(helper.make_node("Relu", [x], [y], name=f"Relu_{y}"))
+            x = y
+        bits = spec.get("bits", act_bits)
+        if bits is not None:
+            x = quant(x, pow2(1, 4), bits, not relu, out=out_name)
+        return x, shape
+
+    shape = list(input_shape)              # (C, *spatial)
+    x = quant("global_in", pow2(), input_bits, input_signed)
+    for li, spec in enumerate(layers):
+        x, shape = apply(spec, x, shape, "global_out" if li == len(layers) - 1 else None)
+    if x != "global_out":
+        nodes.append(helper.make_node("Identity", [x], ["global_out"], name="Identity_out"))
 
     graph = helper.make_graph(
         nodes, name,

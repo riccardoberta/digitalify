@@ -89,7 +89,10 @@ def test_unsupported_operator_is_reported():
         from_qonnx(make_graph(nodes, inits, [1, 4], [1, 4]))
 
 
-def test_branching_is_rejected():
+def test_branches_join_in_an_add():
+    """A tensor read by two nodes whose results are added (branching
+    networks: tests/test_dag.py)."""
+    from digitalify import verify
     inits = {}
     nodes = [
         quant_node("global_in", "xq", "in", inits, 0.5, 8),
@@ -97,5 +100,8 @@ def test_branching_is_rejected():
         helper.make_node("Relu", ["xq"], ["b"], name="r2"),
         helper.make_node("Add", ["a", "b"], ["global_out"], name="add"),
     ]
-    with pytest.raises(UnsupportedOperatorError, match="chains"):
-        from_qonnx(make_graph(nodes, inits, [1, 4], [1, 4]))
+    model = make_graph(nodes, inits, [1, 4], [1, 4])
+    ir = from_qonnx(model)
+    assert [n.op_type for n in ir.nodes] == ["relu", "relu", "fifo", "fifo", "add"]
+    assert len(ir.consumers("__input__")) == 2
+    assert verify(model, n_vectors=16).passed

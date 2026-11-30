@@ -15,6 +15,9 @@ per sample) and is the specification its VHDL must match:
   flatten      (H, W, C) → (1, 1, H·W·C), HWC order
   lut          out = table[table_of[c]][x - in_lo]
   requant      out = clip(shift_round(x·m[c], n[c], R), lo, hi)
+  add          acc[c] = Σ_k mult[k][c]·x_k[c];  relu?;  requant(acc) or acc
+  concat       input beats side by side (channel axis)
+  fifo         identity (buffering only)
 
 ``generate_test_vectors`` produces stimulus for the VHDL testbench, and
 ``digitalify.verify`` compares this model against the QONNX execution of the
@@ -88,6 +91,22 @@ def _requant_node(x: np.ndarray, node: IRNode) -> np.ndarray:
     return _requant(x, rq)
 
 
+def _add(xs: list[np.ndarray], node: IRNode) -> np.ndarray:
+    a = node.attrs
+    mult = np.asarray(a["mult"], dtype=np.int64)
+    acc = sum(x * mult[k] for k, x in enumerate(xs))
+    if a.get("relu"):
+        acc = np.maximum(acc, 0)
+    rq = a.get("requant")
+    return acc if rq is None else _requant(acc, rq)
+
+
+#: Stages with several inputs: fn(list of inputs, node).
+_JOINS = {
+    "add": _add,
+    "concat": lambda xs, node: np.concatenate(xs, axis=-1),
+}
+
 _STAGES = {
     "linear": _linear,
     "relu": lambda x, node: np.maximum(x, 0),
@@ -98,6 +117,7 @@ _STAGES = {
     "flatten": lambda x, node: x.reshape(x.shape[0], 1, 1, -1),
     "lut": _lut,
     "requant": _requant_node,
+    "fifo": lambda x, node: x,
 }
 
 
@@ -120,13 +140,16 @@ def run_reference(ir: IRGraph, inputs: np.ndarray) -> np.ndarray:
     x = np.asarray(inputs, dtype=np.int64).reshape(len(inputs), *ir.input_stream)
     values = {"__input__": x}
     for node in ir.nodes:
-        fn = _STAGES.get(node.op_type)
-        if fn is None:
-            raise ValueError(
-                f"No reference implementation for op_type '{node.op_type}'. "
-                "Add one in digitalify/testing/reference.py."
-            )
-        y = fn(values[node.input_names[0]], node)
+        if node.op_type in _JOINS:
+            y = _JOINS[node.op_type]([values[s] for s in node.input_names], node)
+        else:
+            fn = _STAGES.get(node.op_type)
+            if fn is None:
+                raise ValueError(
+                    f"No reference implementation for op_type '{node.op_type}'. "
+                    "Add one in digitalify/testing/reference.py."
+                )
+            y = fn(values[node.input_names[0]], node)
         values[node.name] = np.asarray(y, dtype=np.int64).reshape(len(x), *node.output_shape)
     return values[ir.nodes[-1].name].reshape(len(x), -1)
 

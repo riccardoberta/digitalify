@@ -1,0 +1,313 @@
+"""
+Branches, joins and bursts: the FIFOs of a dataflow graph.
+
+Two kinds of ``fifo`` stage are inserted after import (:func:`insert_fifos`),
+with depths chosen by the plan:
+
+* in front of every input of a join, so that branches can wait for each
+  other without deadlock (:func:`fifo_depths`, below);
+* in front of every linear stage on an image, so that a folded stage keeps
+  working through the gaps of a bursty input (:func:`smoothing_depths`).
+
+Joins
+
+When a stream feeds several branches that meet again at an ``add`` or a
+``concat`` (a residual block, an inception module), the join takes one beat
+from every input at a time.  A branch that needs many input beats before it
+produces its first output (a 3x3 convolution waits for two rows through its
+line buffers) holds the others back: the broadcast stalls as soon as the
+short branch is full, and the long branch never gets the beats it waits for.
+Each join input therefore goes through a ``fifo`` stage deep enough to hold
+the beats that arrive before their partners can.
+
+The depth comes from the data dependencies of every stage (*need*: the last
+input beat a stage must have seen to produce output beat ``j``), composed
+from the network input, plus the latency difference of the branches for full
+throughput:
+
+    N_s(j)   = last network-input beat output beat j of stream s depends on
+    T_s(j)   = N_s(j) + A_s / cpb      (A_s: clocks of latency along the
+                                         path, cpb: clocks per input beat)
+    depth_k  = max_j #{i : T_k(i) < max_m T_m(j)} - j
+
+``#{...} - j`` counts the beats input ``k`` has produced and the join has
+not consumed yet while the slowest input waits for the network-input beat
+it needs for beat ``j`` (``T`` is extended over successive inferences).
+With ``A = 0`` the formula gives the smallest depth that cannot deadlock
+(:func:`fifo_depths` with ``latency=None``).
+"""
+
+from __future__ import annotations
+
+from typing import Callable
+
+import numpy as np
+
+from digitalify.ir.graph import IRGraph
+from digitalify.ir.node import IRNode
+
+#: Join stages: one beat from every input at a time.
+JOIN_OPS = ("add", "concat")
+
+
+def stage_need(node: IRNode) -> np.ndarray:
+    """``need[j]``: index of the last input beat output beat ``j`` of *node*
+    depends on (-1: none, e.g. a padding border before the first pixel)."""
+    op = node.op_type
+    if op in ("global_pool", "flatten"):
+        return np.full(node.out_pixels, node.in_pixels - 1, dtype=np.int64)
+    if op == "pad":
+        t, l, b, r = node.attrs["pads"]
+        h, w, _ = node.input_shape
+        inside = np.zeros((h + t + b, w + l + r), dtype=np.int64)
+        inside[t:t + h, l:l + w] = 1
+        return np.cumsum(inside.reshape(-1)) - 1
+    if op == "swg":
+        kh, kw = node.attrs["kernel"]
+        sh, sw = node.attrs["stride"]
+        _, w, _ = node.input_shape
+        ho, wo, _ = node.output_shape
+        oy, ox = np.meshgrid(np.arange(ho), np.arange(wo), indexing="ij")
+        return ((oy * sh + kh - 1) * w + ox * sw + kw - 1).reshape(-1).astype(np.int64)
+    if node.in_pixels != node.out_pixels:
+        raise ValueError(f"No beat dependency rule for '{node.name}' ({op}).")
+    return np.arange(node.out_pixels, dtype=np.int64)
+
+
+def network_need(ir: IRGraph) -> dict[str, np.ndarray]:
+    """``N_s`` for the network input and every node (see the module docstring)."""
+    need = {"__input__": np.arange(ir.in_pixels, dtype=np.int64)}
+    for node in ir.nodes:
+        local = stage_need(node)
+        n = np.full(len(local), -1, dtype=np.int64)
+        for src in node.input_names:
+            ns = need[src]
+            n = np.maximum(n, np.where(local >= 0, ns[np.maximum(local, 0)], -1))
+        need[node.name] = n
+    return need
+
+
+def arrival(ir: IRGraph, latency: Callable[[IRNode], float]) -> dict[str, float]:
+    """Clocks from the network input to the output register of every stage
+    along its slowest path (``latency(node)``: the stage's own clocks)."""
+    t = {"__input__": 0.0}
+    for node in ir.nodes:
+        t[node.name] = max(t[s] for s in node.input_names) + float(latency(node))
+    return t
+
+
+def joins(ir: IRGraph) -> list[IRNode]:
+    return [n for n in ir.nodes if n.op_type in JOIN_OPS]
+
+
+def fifo_depths(ir: IRGraph, latency: Callable[[IRNode], float] | None = None,
+                clocks_per_beat: float = 1.0) -> dict[str, int]:
+    """Depth of every ``fifo`` stage in front of a join.
+
+    ``latency=None``: the smallest depths that cannot deadlock.  Otherwise
+    also the latency difference of the branches, so that the join does not
+    stall the network at ``clocks_per_beat`` clocks per network-input beat.
+    """
+    need = network_need(ir)
+    arr = arrival(ir, latency) if latency is not None else None
+    by_name = {n.name: n for n in ir.nodes}
+    period = ir.in_pixels                  # network-input beats per inference
+    out: dict[str, int] = {}
+    for join in joins(ir):
+        times = []
+        for src in join.input_names:
+            # the FIFO itself does not count: measure from its source
+            node = by_name.get(src)
+            base = node.input_names[0] if node is not None and node.op_type == "fifo" else src
+            t = need[base].astype(float)
+            if arr is not None:
+                t = t + arr[base] / clocks_per_beat
+            times.append(t)
+        # successive inferences follow one another: repeat the pattern until
+        # the latest beat of the first inference is covered
+        frames = int(np.ceil((max(t.max() for t in times) + 1) / period)) + 1
+        ext = [np.concatenate([t + f * period for f in range(frames)]) for t in times]
+        n = len(times[0])
+        latest = np.max([t[:n] for t in ext], axis=0)
+        for src, t in zip(join.input_names, ext):
+            node = by_name.get(src)
+            if node is None or node.op_type != "fifo":
+                continue
+            # beats input k has produced before the slowest input can produce
+            # beat j (it waits for later input), minus the j already consumed
+            held = np.searchsorted(t, latest, side="left") - np.arange(n)
+            out[src] = int(max(0, held.max()))
+    return out
+
+
+#: Smoothing FIFOs hold at most this many beats in the skid buffers already.
+SKID_BEATS = 2
+
+
+#: Stages a burst passes through unchanged in rate (one beat per clock).
+_WINDOW_CHAIN = ("pad", "swg", "pool", "relu", "requant", "lut", "fifo")
+
+
+def _local_chain(ir: IRGraph, fifo: IRNode):
+    """The window chain in front of *fifo*: ``(producer, need, dense, frame)``.
+
+    *producer* is the stage whose stream feeds the chain (``"__input__"``
+    for the network input).  The chain advances one beat per clock on its
+    longest stream (the padded image): ``need[j]`` is the beat of that dense
+    stream beat ``j`` entering the FIFO waits for, ``dense[i]`` the producer
+    beat dense beat ``i`` waits for (-1: a padding border, none), and
+    *frame* the producer beats per inference."""
+    def compose(idx, node):
+        local = stage_need(node)
+        return np.where(idx >= 0, local[np.maximum(idx, 0)], -1)
+
+    by_name = {n.name: n for n in ir.nodes}
+    chain, cur = [], fifo.input_names[0]     # chain[i] feeds chain[i - 1]; the last reads the producer
+    while cur in by_name and by_name[cur].op_type in _WINDOW_CHAIN and len(by_name[cur].input_names) == 1:
+        chain.append(by_name[cur])
+        cur = by_name[cur].input_names[0]
+    frame = by_name[cur].out_pixels if cur in by_name else ir.in_pixels
+    n_out = chain[0].out_pixels if chain else frame
+    need = np.arange(n_out, dtype=np.int64)
+    if not chain:
+        return cur, need, np.arange(frame, dtype=np.int64), frame
+    # the dense stream is the longest chain input (the padded image)
+    k = max(range(len(chain)), key=lambda i: chain[i].in_pixels)
+    for node in chain[:k + 1]:
+        need = compose(need, node)
+    to_prod = np.arange(chain[k].in_pixels, dtype=np.int64)
+    for node in chain[k + 1:]:
+        to_prod = compose(to_prod, node)
+    return cur, need, to_prod, frame
+
+
+def _frame_period(need: np.ndarray, dense: np.ndarray, ready: np.ndarray, p: float, c: float,
+                  depth: int, period: float, frames: int = 4) -> float:
+    """Steady-state clocks per inference of a folded stage (``c`` clocks per
+    beat) behind a FIFO of *depth* beats, fed through a window chain that
+    advances one dense beat per clock; real dense beats wait for their
+    producer beat, which comes at most every ``p`` clocks and exists from
+    ``f · period + ready[i]`` (the network input it depends on, accepted
+    one beat per clock)."""
+    n, nd, frame = len(need), len(dense), len(ready)
+    held = depth + SKID_BEATS                 # beats between the chain and the stage
+    emit = np.zeros(n * frames)
+    start = np.zeros(n * frames)
+    made = np.full(frame * (frames + 1), np.inf)       # producer beat q emitted at
+    used = np.full(frame * (frames + 1), np.inf)       # producer beat q taken by the chain at
+    produced = -1
+    t_dense, done = -np.inf, -1
+    for j in range(n * frames):
+        f, local = divmod(j, n)
+        target = f * nd + need[local]
+        e_prev = emit[j - 1] if j else -np.inf
+        if target > done:
+            # the chain moves again once the previous window has left it
+            t_dense = max(t_dense, e_prev)
+            while done < target:
+                done += 1
+                fd, ld = divmod(done, nd)
+                q = dense[ld]
+                t_dense += 1
+                if q >= 0:
+                    q += fd * frame
+                    while produced < q:
+                        # the producer holds SKID_BEATS beats: it waits for the chain
+                        produced += 1
+                        fi, li = divmod(produced, frame)
+                        t = fi * period + ready[li]
+                        if produced:
+                            t = max(t, made[produced - 1] + p)
+                        if produced >= SKID_BEATS:
+                            t = max(t, used[produced - SKID_BEATS])
+                        made[produced] = t
+                    t_dense = max(t_dense, made[q])
+                    used[q] = min(used[q], t_dense)
+        e = max(t_dense, e_prev + 1)
+        if j >= held:
+            e = max(e, start[j - held])       # a FIFO slot frees when the stage takes a beat
+        emit[j] = e
+        start[j] = e if j == 0 else max(e, start[j - 1] + c)
+    last = [start[(k + 1) * n - 1] for k in range(frames)]
+    return last[-1] - last[-2]
+
+
+def smoothing_depths(ir: IRGraph, service: dict[str, float], period: float) -> dict[str, int]:
+    """Depth of every smoothing ``fifo`` (in front of a linear stage on an
+    image): the beats that must wait so that the linear stage, folded to
+    ``service[name]`` clocks per beat, keeps the network's *period* (clocks
+    per inference) although its input arrives in bursts.
+
+    A sliding window emits nothing on the padding border and on the rows
+    and columns a stride skips, then emits a row of windows as fast as the
+    border is generated; a folded stage behind it idles in the gaps unless
+    windows wait for it.  :func:`_frame_period` follows the chain beat by
+    beat (producer at its own peak rate, ``service`` of a linear producer or
+    one beat per clock); the depth is the smallest that keeps the period."""
+    by_name = {n.name: n for n in ir.nodes}
+    net = None
+    out: dict[str, int] = {}
+    for node in ir.nodes:
+        if node.op_type != "fifo" or "feeds" not in node.attrs:
+            continue
+        c = float(service.get(node.attrs["feeds"], 1))
+        producer, need, dense, frame = _local_chain(ir, node)
+        if c <= 1 or len(need) <= 1:
+            out[node.name] = 0
+            continue
+        net = net if net is not None else network_need(ir)
+        ready = np.maximum(net[producer], 0).astype(float)
+        p = float(service.get(producer, 1)) if producer in by_name else 1.0
+        key = (hash(need.tobytes()), hash(dense.tobytes()), hash(ready.tobytes()), p, c, period)
+        if key not in _SMOOTH_CACHE:
+            best = _frame_period(need, dense, ready, p, c, len(need), period)
+            goal = max(period, best) * (1 + 1e-6) + 1
+            lo, hi = 0, len(need)
+            while lo < hi:
+                mid = (lo + hi) // 2
+                if _frame_period(need, dense, ready, p, c, mid, period) <= goal:
+                    hi = mid
+                else:
+                    lo = mid + 1
+            if len(_SMOOTH_CACHE) > 4096:
+                _SMOOTH_CACHE.clear()
+            _SMOOTH_CACHE[key] = lo
+        out[node.name] = _SMOOTH_CACHE[key]
+    return out
+
+
+_SMOOTH_CACHE: dict = {}
+
+
+def insert_fifos(ir: IRGraph) -> None:
+    """Insert ``fifo`` stages (in place):
+
+    * in front of every join input (attribute ``join``); its ``lag`` is the
+      smallest depth that cannot deadlock;
+    * in front of every linear stage on an image (attribute ``feeds``,
+      ``lag`` 0): a smoothing buffer, used when the stage is folded and its
+      input arrives in bursts (:func:`smoothing_depths`).
+
+    The depths are plan knobs; depth 0 removes the FIFO.  Join FIFOs are
+    named ``fifo_<k>``, smoothing FIFOs ``smooth_<k>``."""
+    nodes, count = [], {"fifo": 0, "smooth": 0}
+
+    def fifo(src, shape, dtype, attrs):
+        prefix = "fifo" if "join" in attrs else "smooth"
+        node = IRNode(f"{prefix}_{count[prefix]}", "fifo", [src], tuple(shape), tuple(shape), dtype, dtype,
+                      {"lag": 0, **attrs})
+        count[prefix] += 1
+        nodes.append(node)
+        return node.name
+
+    for node in ir.nodes:
+        if node.op_type in JOIN_OPS:
+            node.input_names = [fifo(src, node.input_shapes[i], node.input_dtypes[i], {"join": node.name})
+                                for i, src in enumerate(node.input_names)]
+        elif node.op_type == "linear" and node.in_pixels > 1:
+            node.input_names = [fifo(node.input_names[0], node.input_shape, node.input_dtype,
+                                     {"feeds": node.name})]
+        nodes.append(node)
+    ir.nodes = nodes
+    for name, depth in fifo_depths(ir).items():
+        ir.get_node(name).attrs["lag"] = depth

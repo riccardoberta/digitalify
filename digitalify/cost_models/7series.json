@@ -2,53 +2,63 @@
  "family": "7series",
  "coefficients": {
   "luts": {
+   "add_bits": 0.1594,
    "buf_bits": 0.5254,
-   "cmul_area": 0.0813,
-   "cmul_signed_bits": 0.606,
+   "cmul_area": 0.081,
+   "cmul_signed_bits": 0.6051,
    "elem_bits": 0.3542,
-   "gp_bits": 1.1962,
+   "fifo_ctrl": 2.3221,
+   "fifo_lut": 0.7644,
+   "gp_bits": 1.1386,
+   "is_add": 10.7735,
+   "is_concat": 33.1477,
+   "is_fifo": 6.8927,
+   "is_global_pool": 6.146,
    "is_lut": 12.0,
-   "is_pad": 17.9664,
-   "is_pool": 35.2953,
-   "is_swg": 19.8841,
-   "lb_bits": 0.0719,
-   "mux_bits": 0.4572,
-   "outbuf_bits": 1.7268,
-   "pool_bits": 0.1104,
-   "reg_bits": 0.1871,
-   "rom_lut": 1.2485,
-   "rot_bits": 0.5399,
-   "rq_vmul_bits": 1.2652,
-   "table_lut": 0.7812,
-   "thr_bits": 0.1237,
-   "vmul_bits": 0.9673,
-   "win_bits": 0.5109
+   "is_pad": 17.0149,
+   "is_pool": 35.4289,
+   "is_swg": 22.1696,
+   "lb_bits": 0.0491,
+   "mux_bits": 0.465,
+   "outbuf_bits": 1.5469,
+   "pool_bits": 0.1101,
+   "reg_bits": 0.1903,
+   "rom_lut": 1.5142,
+   "rot_bits": 0.5038,
+   "rq_vmul_bits": 1.2399,
+   "table_lut": 0.7813,
+   "thr_bits": 0.117,
+   "vmul_bits": 0.9719,
+   "win_bits": 0.5626
   },
   "ffs": {
-   "buf_bits": 2.7305,
+   "add_bits": 0.0587,
+   "buf_bits": 2.7453,
    "cmul_area": 0.0023,
-   "cmul_signed_bits": 0.0005,
-   "elem_bits": 0.2188,
-   "fold_ctrl": 6.853,
-   "gp_bits": 2.6656,
-   "is_global_pool": 5.6241,
+   "cmul_signed_bits": 0.0006,
+   "elem_bits": 0.233,
+   "fifo_lut": 0.4525,
+   "fold_ctrl": 5.8741,
+   "gp_bits": 2.6877,
+   "is_concat": 87.9854,
+   "is_fifo": 3.3807,
+   "is_global_pool": 3.2881,
    "is_lut": 51.0,
-   "is_pad": 16.0972,
-   "is_pool": 27.8511,
-   "is_swg": 20.1155,
-   "mux_bits": 1.6032,
-   "outbuf_bits": 2.3123,
-   "pool_bits": 0.382,
-   "reg_bits": 0.6748,
-   "rom_lut": 0.224,
-   "rq_vmul_bits": 0.2594,
-   "skid_bits": 1.3437,
-   "table_lut": 0.1563,
-   "thr_bits": 0.0243,
-   "tree_bits": 0.1525,
-   "vmul_bits": 0.0708,
-   "win_bits": 1.3572,
-   "xreg_bits": 0.876
+   "is_pad": 12.5537,
+   "is_pool": 28.1585,
+   "mux_bits": 1.5695,
+   "outbuf_bits": 2.4161,
+   "pool_bits": 0.3874,
+   "reg_bits": 0.6758,
+   "rom_lut": 0.1739,
+   "rq_vmul_bits": 0.3667,
+   "skid_bits": 1.3295,
+   "table_lut": 0.1705,
+   "thr_bits": 0.0229,
+   "tree_bits": 0.2504,
+   "vmul_bits": 0.0281,
+   "win_bits": 1.4147,
+   "xreg_bits": 0.8971
   }
  },
  "rules": {
@@ -57,25 +67,25 @@
  },
  "error": {
   "luts": {
-   "median": 0.079,
-   "max": 0.422,
-   "runs": 34
+   "median": 0.066,
+   "max": 0.424,
+   "runs": 40
   },
   "ffs": {
-   "median": 0.046,
-   "max": 0.241,
-   "runs": 34
+   "median": 0.038,
+   "max": 0.243,
+   "runs": 40
   },
   "dsps": {
    "median": 0.0,
    "max": 0.0,
-   "runs": 10
+   "runs": 12
   },
   "brams": {
    "median": 0.0,
    "max": 0.0,
-   "runs": 14
+   "runs": 18
   }
  },
- "calibrated_on": "xc7a200t, 34 syntheses, 278 stages (2026-11-29 20:29)"
+ "calibrated_on": "xc7a200t, 40 syntheses, 392 stages (2026-11-30 00:45)"
 }

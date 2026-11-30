@@ -68,9 +68,9 @@ def test_vhdl_matches_reference(variant, ghdl):
 def test_lowering_of_conv_pool_linear():
     ir = digitalify.from_qonnx(_model("conv_pool_linear"))
     assert [n.op_type for n in ir.nodes] == [
-        "pad", "swg", "linear", "swg", "pool", "swg", "linear", "linear"]
+        "pad", "swg", "fifo", "linear", "swg", "pool", "swg", "linear", "linear"]
     assert ir.input_stream == (8, 8, 3) and ir.output_stream == (1, 1, 5)
-    conv = ir.nodes[2]
+    conv = ir.get_node("linear_0")
     assert conv.input_shape == (8, 8, 27) and conv.output_shape == (8, 8, 4)
 
 

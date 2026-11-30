@@ -15,11 +15,9 @@ on one network.  For each case :func:`run_benchmark`:
 The :class:`BenchmarkReport` shows as a table in a notebook, saves to JSON
 and compares with an earlier run (``report.compare(previous)``).
 
-The suite covers the families the generator supports today (MLPs, CNNs,
-1-D convolutions, depthwise-separable blocks, autoencoders, lookup-table
-activations, threshold activations, low and mixed precision); cases for new
-families (residual, U-Net, TCN, recurrent, transformer) are added as the
-generator learns them.
+The suite covers MLPs, CNNs, 1-D convolutions, depthwise-separable blocks,
+autoencoders, residual and inception-like networks, lookup-table and threshold
+activations, and low and mixed precision.
 """
 
 from __future__ import annotations
@@ -33,6 +31,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
+from digitalify._version import get_version
 from digitalify.device import get_device
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
@@ -125,6 +124,38 @@ SUITE: dict[str, BenchmarkCase] = {c.name: c for c in [
                            dict(type="act", fn="Sigmoid", bits=4, signed=False), dict(type="maxpool"),
                            dict(type="flatten"), dict(type="linear", out=10, relu=False, bits=8)],
              weight_bits=4, act_bits=6, name="lut_cnn", seed=17), fps=50_000, tolerance_lsb=1),
+    BenchmarkCase(
+        "resnet_tiny", "ResNet", "residual CNN: 3x32x32, conv16, residual block, downsampling residual "
+        "block (stride 2, 1x1 shortcut) to 32 channels, gap, linear10",
+        _cnn((3, 32, 32), [
+            dict(type="conv", out=16, kernel=3, pad=1),
+            dict(type="block", body=[dict(type="conv", out=16, kernel=3, pad=1),
+                                     dict(type="conv", out=16, kernel=3, pad=1, relu=False, bits=5)]),
+            dict(type="block", body=[dict(type="conv", out=32, kernel=3, stride=2, pad=1),
+                                     dict(type="conv", out=32, kernel=3, pad=1, relu=False, bits=5)],
+                 shortcut=[dict(type="conv", out=32, kernel=1, stride=2, relu=False, bits=5)]),
+            dict(type="gap"), dict(type="flatten"), dict(type="linear", out=10, relu=False, bits=8)],
+             weight_bits=4, act_bits=4, name="resnet_tiny", seed=18), fps=10_000),
+    BenchmarkCase(
+        "res_mlp", "Residual MLP", "32-64, two residual blocks of 64-64, 10 outputs; one inference per clock",
+        _cnn((32,), [
+            dict(type="linear", out=64),
+            dict(type="block", body=[dict(type="linear", out=64), dict(type="linear", out=64, relu=False, bits=6)]),
+            dict(type="block", body=[dict(type="linear", out=64), dict(type="linear", out=64, relu=False, bits=6)]),
+            dict(type="linear", out=10, relu=False, bits=8)],
+             weight_bits=4, act_bits=4, name="res_mlp", seed=19)),
+    BenchmarkCase(
+        "inception_tiny", "Inception", "3x16x16, conv16, two modules concatenating a 3x3 and a 1x1 branch "
+        "(differently quantised), maxpool between, gap, linear10",
+        _cnn((3, 16, 16), [
+            dict(type="conv", out=16, kernel=3, pad=1),
+            dict(type="block", body=[dict(type="conv", out=8, kernel=3, pad=1)],
+                 shortcut=[dict(type="conv", out=8, kernel=1)], merge="concat"),
+            dict(type="maxpool"),
+            dict(type="block", body=[dict(type="conv", out=16, kernel=3, pad=1)],
+                 shortcut=[dict(type="conv", out=16, kernel=1)], merge="concat"),
+            dict(type="gap"), dict(type="flatten"), dict(type="linear", out=10, relu=False, bits=8)],
+             weight_bits=4, act_bits=4, name="inception_tiny", seed=20), fps=20_000),
 ]}
 
 
@@ -185,6 +216,7 @@ class BenchmarkReport:
     started: str
     results: list = field(default_factory=list)
     digitalify_commit: str | None = None
+    digitalify_version: str | None = None
 
     def __repr__(self) -> str:
         return self.summary()
@@ -197,6 +229,7 @@ class BenchmarkReport:
     def to_dict(self) -> dict:
         return {"device": self.device, "clock_mhz": self.clock_mhz, "started": self.started,
                 "digitalify_commit": self.digitalify_commit,
+                "digitalify_version": self.digitalify_version,
                 "results": [asdict(r) for r in self.results]}
 
     def save(self, path) -> Path:
@@ -330,7 +363,8 @@ def run_benchmark(cases=None, device="nexys_video", clock_mhz: float | None = No
     if unknown:
         raise ValueError(f"Unknown benchmark cases {unknown}; known: {list(SUITE)}.")
     report = BenchmarkReport(dev.name, clock, datetime.now().strftime("%Y-%m-%d %H:%M"),
-                             digitalify_commit=_git_commit())
+                             digitalify_commit=_git_commit(),
+                             digitalify_version=get_version())
     say = _progress(progress)
 
     jobs = []

@@ -3,7 +3,7 @@ Intermediate representation graph.
 
 An IRGraph is a topologically ordered list of IRNodes describing the data
 flow of a network from a single quantised input tensor to a single output
-tensor, plus the information needed to move between real values and the
+tensor (the last node), plus the information needed to move between real values and the
 integers carried by the hardware:
 
     real_input  = input_scale  * q_input
@@ -34,7 +34,9 @@ class IRGraph:
         Valid VHDL identifier used as prefix for every entity
         (the top level is ``<name>_top``).
     nodes : list[IRNode]
-        Topologically ordered computation nodes.
+        Topologically ordered computation nodes; the last one produces the
+        network output.  A node may feed several others (the stream is
+        broadcast) and ``add`` / ``concat`` nodes join several streams.
     input_shape, output_shape : tuple[int, ...]
         ONNX shapes of the network input / output, batch dimension excluded.
     input_stream, output_stream : tuple[int, int, int]
@@ -76,6 +78,36 @@ class IRGraph:
             if n.name == name:
                 return n
         raise KeyError(f"No node named '{name}' in graph '{self.name}'")
+
+    def consumers(self, name: str) -> list[IRNode]:
+        """Nodes reading the output of *name* (``"__input__"``: the network
+        input), once per edge."""
+        return [n for n in self.nodes for src in n.input_names if src == name]
+
+    @property
+    def is_chain(self) -> bool:
+        """True when every node has one input and feeds at most one node."""
+        return all(len(n.input_names) == 1 for n in self.nodes) and all(
+            len(self.consumers(n)) <= 1 for n in ["__input__", *(m.name for m in self.nodes)])
+
+    def validate(self) -> None:
+        """Check the graph structure: unique names, inputs defined before
+        use, and every node except the last feeding another one."""
+        from digitalify.exceptions import VHDLGenerationError
+        known = {"__input__"}
+        for n in self.nodes:
+            if n.name in known:
+                raise VHDLGenerationError(f"Duplicate node name '{n.name}'.")
+            missing = [s for s in n.input_names if s not in known]
+            if not n.input_names or missing:
+                raise VHDLGenerationError(
+                    f"Node '{n.name}' has inputs {n.input_names}; expected earlier nodes.")
+            known.add(n.name)
+        dead = [n.name for n in self.nodes[:-1] if not self.consumers(n.name)]
+        if dead:
+            raise VHDLGenerationError(
+                f"Node(s) {dead} feed nothing: every branch must reach the output "
+                f"('{self.nodes[-1].name}').")
 
     # ------------------------------------------------------------------
     # Stream geometry
@@ -160,6 +192,7 @@ class IRGraph:
         """Human-readable table of the stages."""
         lines = [f"IRGraph '{self.name}': input {self.input_stream} {self.input_dtype} "
                  f"(scale {self.input_scale:g})"]
+        prev = "__input__"
         for n in self.nodes:
             a = n.attrs
             extra = ""
@@ -177,8 +210,17 @@ class IRGraph:
                 extra = f"  {a['mode']}"
             elif n.op_type == "pad":
                 extra = f"  pads {a['pads']} value {a['value']}"
+            elif n.op_type == "add":
+                rq = a.get("requant")
+                extra = (f"  acc:{a['acc_dtype']}{' +relu' if a.get('relu') else ''}"
+                         + (f" requant({rq['rounding']}{'' if rq['exact'] else ', approx'})" if rq else ""))
+            elif n.op_type == "fifo":
+                extra = f"  lag {a['lag']}"
+            if len(n.input_names) > 1 or (n.input_names and n.input_names[0] != prev):
+                extra += f"  <- {', '.join(n.input_names)}"
             lines.append(f"  {n.name:<14} {n.op_type:<11} {str(n.input_shape):>14} {n.input_dtype}"
                          f" -> {str(n.output_shape):>14} {n.output_dtype}{extra}")
+            prev = n.name
         lines.append(f"output {self.output_stream} {self.output_dtype}")
         return "\n".join(lines)
 

@@ -1,8 +1,12 @@
+import runpy
+
 from setuptools import find_packages, setup
+
+VERSION = runpy.run_path("digitalify/_version.py")["get_version"]()
 
 setup(
     name="digitalify",
-    version="0.2.0",
+    version=VERSION,
     description="Convert quantized QONNX models to bit-exact synthesisable VHDL",
     author="Riccardo Berta",
     author_email="riccardo.berta@unige.it",

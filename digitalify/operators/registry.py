@@ -11,6 +11,7 @@ To add a new stage:
 
 from digitalify.operators.activations import LUTOperator, ReLUOperator, RequantOperator
 from digitalify.operators.linear import LinearOperator
+from digitalify.operators.merge import AddOperator, ConcatOperator, FIFOOperator
 from digitalify.operators.window import (
     FlattenOperator,
     GlobalPoolOperator,
@@ -30,4 +31,7 @@ OPERATOR_REGISTRY: dict[str, type] = {
     "pool": PoolOperator,
     "global_pool": GlobalPoolOperator,
     "flatten": FlattenOperator,
+    "add": AddOperator,
+    "concat": ConcatOperator,
+    "fifo": FIFOOperator,
 }

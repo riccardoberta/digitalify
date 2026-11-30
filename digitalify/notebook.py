@@ -6,8 +6,9 @@ Jupyter interface: plan, inspect, edit, build and simulate a network.
 >>> ui                     # last line of a cell: shows the editor
 
 The editor shows the device and the target, one row of knobs per stage
-(folding, pipeline registers, thresholds) and the plan's estimates, which
-update at every change.  "Re-plan" applies a new device / target and keeps
+(folding, pipeline registers, thresholds; the depth of the FIFOs in front
+of the branch joins) and the plan's estimates, which update at every
+change.  "Re-plan" applies a new device / target and keeps
 the knobs changed by hand; "Build VHDL", "Simulate" and "Save plan" act on
 the plan as shown.  Everything the buttons do is also a method
 (:meth:`PlanEditor.replan`, :meth:`build`, :meth:`simulate`, :meth:`save`),
@@ -41,6 +42,8 @@ def plan_html(plan: Plan) -> str:
         if k["op"] == "linear":
             fold = "parallel" if est.get("parallel") else f"{k['fold'][0]} &times; {k['fold'][1]}"
             thr = "yes" if k["thresholds"] else "no"
+        elif k["op"] == "fifo":
+            fold, thr = (f"depth {k['depth']}" if k["depth"] else "none (wired)"), "&ndash;"
         else:
             fold, thr = "&ndash;", "&ndash;"
         style = ' style="font-weight:bold"' if name == bott else ""
@@ -226,6 +229,15 @@ class PlanEditor:
                                               indent=False, layout=w.Layout(width="100px"))
                 row = [label, ws["fold"], *(ws[f] for f in LINEAR_FLAGS[:2]), ws["tree_every"],
                        *(ws[f] for f in LINEAR_FLAGS[2:4]), ws["mult_depth"], ws["round"], ws["thresholds"]]
+            elif knobs["op"] == "fifo":
+                lag = int(node.attrs.get("lag", 0))
+                ws["depth"] = w.BoundedIntText(value=int(knobs["depth"]), min=0, max=1 << 20,
+                                               description="depth", layout=w.Layout(width="160px"))
+                before = node.attrs.get("join") or node.attrs.get("feeds", "")
+                hint = (f"minimum {lag} (below: deadlock); 0 = no FIFO" if "join" in node.attrs
+                        else "smooths bursts for a folded stage; 0 = no FIFO")
+                row = [label, w.HTML(f"FIFO before <code>{before}</code>", layout=w.Layout(width="260px")),
+                       ws["depth"], w.HTML(f"<small>{hint}</small>")]
             else:
                 ws["pool"] = w.Checkbox(value="pool" in p.stages, description="pool register",
                                         indent=False)
@@ -248,6 +260,8 @@ class PlanEditor:
                     stages.append(f"{flag}:{n}" if n > 1 else flag)
             knobs["pipeline"] = stages
             knobs["thresholds"] = bool(ws["thresholds"].value)
+        elif knobs["op"] == "fifo":
+            knobs["depth"] = int(ws["depth"].value)
         else:
             knobs["pipeline"] = ["pool"] if ws["pool"].value else []
         return knobs

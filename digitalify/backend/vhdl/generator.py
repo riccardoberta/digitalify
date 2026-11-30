@@ -10,7 +10,9 @@ Given an ``IRGraph``, the generator:
    constants baked in).
 3. Emits ``<graph>_top.vhd``, a structural entity that instantiates every
    stage and wires their valid / ready / data streams following
-   ``IRNode.input_names``.
+   ``IRNode.input_names``; a stream read by several stages goes through
+   the shared broadcast ``<graph>_fork``, and the ``fifo`` stages in front
+   of the joins get their depth from the plan (depth 0: no FIFO).
 
 Entity names are prefixed with the graph name so that several networks can
 live in the same VHDL library.
@@ -33,10 +35,13 @@ plan
 
 from __future__ import annotations
 
+from dataclasses import replace
+
+from digitalify._version import get_version
 from digitalify.exceptions import UnsupportedOperatorError, VHDLGenerationError
 from digitalify.ir.graph import IRGraph
 from digitalify.ir.node import IRNode
-from digitalify.operators.base import VHDLOperator, normalize_pipeline, skid_buffer
+from digitalify.operators.base import VHDLOperator, fork_entity, normalize_pipeline, skid_buffer
 from digitalify.operators.registry import OPERATOR_REGISTRY
 
 
@@ -64,6 +69,7 @@ class VHDLGenerator:
         """
         if not ir.nodes:
             raise VHDLGenerationError("IRGraph is empty — nothing to generate.")
+        ir.validate()
         if self.plan is not None:
             self.plan.check(ir)
         unknown = set(self.folding) - {n.name for n in ir.nodes if n.op_type == "linear"}
@@ -71,8 +77,11 @@ class VHDLGenerator:
             raise ValueError(f"folding names {sorted(unknown)}, which are not linear stages of "
                              f"'{ir.name}' ({[n.name for n in ir.nodes if n.op_type == 'linear']}).")
 
+        ir = self.prepared(ir)
         handlers = {node.name: self._handler(node) for node in ir.nodes}
         files: dict[str, str] = {f"{ir.name}_skid.vhd": skid_buffer(ir.name)}
+        if not ir.is_chain:
+            files[f"{ir.name}_fork.vhd"] = fork_entity(ir.name)
         for node in ir.nodes:
             files[f"{self.entity_name(ir, node)}.vhd"] = handlers[node.name].architecture(
                 node, self.entity_name(ir, node)
@@ -80,15 +89,49 @@ class VHDLGenerator:
         files[f"{ir.name}_top.vhd"] = self._top_level(ir, handlers)
         return files
 
+    # ------------------------------------------------------------------
+    # Branch FIFOs
+    # ------------------------------------------------------------------
+
+    def fifo_depths(self, ir: IRGraph) -> dict[str, int]:
+        """Depth of every ``fifo`` stage: from the plan, or the planner's
+        suggestion for this generator's pipeline and folding."""
+        if not any(n.op_type == "fifo" for n in ir.nodes):
+            return {}
+        if self.plan is not None:
+            return {n.name: int(self.plan.nodes[n.name]["depth"]) for n in ir.nodes if n.op_type == "fifo"}
+        from digitalify.planner import suggest_fifo_depths
+        return suggest_fifo_depths(ir, self._handler)
+
+    def prepared(self, ir: IRGraph) -> IRGraph:
+        """*ir* with the depth of every FIFO set; FIFOs of depth 0 are
+        removed (the join input is wired to the branch directly)."""
+        depths = self.fifo_depths(ir)
+        if not depths:
+            return ir
+        alias, nodes = {}, []
+        for node in ir.nodes:
+            node = replace(node, input_names=[alias.get(s, s) for s in node.input_names])
+            if node.op_type == "fifo":
+                if depths[node.name] <= 0:
+                    alias[node.name] = node.input_names[0]
+                    continue
+                node = replace(node, attrs={**node.attrs, "depth": depths[node.name]})
+            nodes.append(node)
+        return replace(ir, nodes=nodes)
+
     @staticmethod
     def entity_name(ir: IRGraph, node: IRNode) -> str:
         return f"{ir.name}_{node.name}"
 
     def latency(self, ir: IRGraph) -> int:
         """Nominal clocks from the first input beat to the first output beat
-        without stalls (each stage's core plus its skid buffer).  Stages
-        that wait for a whole tensor count their input beats."""
-        return sum(self._handler(n).node_latency(n) + 1 for n in ir.nodes)
+        without stalls (each stage's core plus its skid buffer, along the
+        slowest path).  Stages that wait for a whole tensor count their
+        input beats."""
+        from digitalify.ir.dag import arrival
+        ir = self.prepared(ir)
+        return int(arrival(ir, lambda n: self._handler(n).node_latency(n) + 1)[ir.nodes[-1].name])
 
     def _handler(self, node: IRNode) -> VHDLOperator:
         cls = OPERATOR_REGISTRY.get(node.op_type)
@@ -119,9 +162,10 @@ class VHDLGenerator:
             + (f"-- Pipeline: {self.pipeline.describe()}\n" if self.pipeline else "")
             + (f"-- Plan: {self._plan_line()}\n" if self.plan is not None else "")
             + "-- Stages:\n"
-            + "".join(f"--   {n.name:<14} {n.op_type:<11} {handlers[n.name].describe(n)}\n"
+            + "".join(f"--   {n.name:<14} {n.op_type:<11} {handlers[n.name].describe(n)}"
+                      + (f"  <- {', '.join(n.input_names)}" if len(n.input_names) > 1 else "") + "\n"
                       for n in ir.nodes)
-            + "-- Generated by digitalify\n\n"
+            + f"-- Generated by digitalify {get_version()}\n\n"
             "library ieee;\n"
             "use ieee.std_logic_1164.all;\n"
             "use ieee.numeric_std.all;\n\n"
@@ -143,6 +187,19 @@ class VHDLGenerator:
         for node in ir.nodes:
             src += handlers[node.name].component_declaration(node, self.entity_name(ir, node)) + "\n\n"
 
+        if not ir.is_chain:
+            src += (f"    component {ir.name}_fork is\n"
+                    "        generic (N : positive);\n"
+                    "        port (\n"
+                    "            clk       : in  std_logic;\n"
+                    "            rst       : in  std_logic;\n"
+                    "            in_valid  : in  std_logic;\n"
+                    "            in_ready  : out std_logic;\n"
+                    "            out_valid : out std_logic_vector(N - 1 downto 0);\n"
+                    "            out_ready : in  std_logic_vector(N - 1 downto 0)\n"
+                    "        );\n"
+                    f"    end component {ir.name}_fork;\n\n")
+
         src += "    -- Streams between stages\n"
         src += ("    signal top_in_valid, top_in_ready : std_logic;\n"
                 f"    signal top_in_data : std_logic_vector({in_bits - 1} downto 0);\n")
@@ -150,25 +207,40 @@ class VHDLGenerator:
             bits = node.out_features * node.output_dtype.bits
             src += (f"    signal {node.name}_valid, {node.name}_ready : std_logic;\n"
                     f"    signal {node.name}_data  : std_logic_vector({bits - 1} downto 0);\n")
+
+        # A stream read by several stages is broadcast: one handshake per reader.
+        def sig(name):
+            return "top_in" if name == "__input__" else name
+
+        edges, forks = {}, []
+        for source in ["__input__", *(n.name for n in ir.nodes)]:
+            readers = [(n.name, k) for n in ir.nodes for k, s in enumerate(n.input_names) if s == source]
+            s = sig(source)
+            if len(readers) == 1:
+                edges[readers[0]] = (f"{s}_valid", f"{s}_ready", f"{s}_data")
+            elif len(readers) > 1:
+                forks.append((s, len(readers)))
+                for e, r in enumerate(readers):
+                    edges[r] = (f"{s}_b{e}_valid", f"{s}_b{e}_ready", f"{s}_data")
+                    src += f"    signal {s}_b{e}_valid, {s}_b{e}_ready : std_logic;\n"
         src += (
             "\nbegin\n\n"
             "    top_in_valid <= in_valid;\n"
             "    top_in_data  <= in_data;\n"
             "    in_ready     <= top_in_ready;\n\n"
         )
+        for s, n in forks:
+            maps = ["            clk       => clk", "            rst       => rst",
+                    f"            in_valid  => {s}_valid", f"            in_ready  => {s}_ready"]
+            maps += [f"            out_valid({e}) => {s}_b{e}_valid" for e in range(n)]
+            maps += [f"            out_ready({e}) => {s}_b{e}_ready" for e in range(n)]
+            src += (f"    {s}_fork : {ir.name}_fork\n        generic map (N => {n})\n"
+                    "        port map (\n" + ",\n".join(maps) + "\n        );\n\n")
 
-        known = {"__input__"}
         for node in ir.nodes:
-            if len(node.input_names) != 1 or node.input_names[0] not in known:
-                raise VHDLGenerationError(
-                    f"Node '{node.name}' has inputs {node.input_names}; expected one earlier node."
-                )
-            prev = node.input_names[0]
-            src += handlers[node.name].instantiation(
-                node, self.entity_name(ir, node),
-                "top_in" if prev == "__input__" else prev, node.name,
-            ) + "\n\n"
-            known.add(node.name)
+            ins = [edges[(node.name, k)] for k in range(len(node.input_names))]
+            src += handlers[node.name].instantiation(node, self.entity_name(ir, node), ins,
+                                                     node.name) + "\n\n"
 
         last = ir.nodes[-1].name
         src += (

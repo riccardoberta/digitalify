@@ -8,8 +8,9 @@ stages (see ``docs/dataflow_design.md``).
 
 The model is first normalised with ``qonnx.util.cleanup.cleanup_model``
 (shape inference, constant folding with Quant nodes preserved, unique names,
-batch size 1).  The graph is then walked from the single input to the single
-output:
+batch size 1).  The graph is then visited in topological order from the
+single input to the single output; a chain of nodes that fuses into one
+stage stops where a tensor feeds several nodes (a branch):
 
     input ─► Quant                                  network input quantiser
     MatMul | Gemm (Quant(W))                        ┐
@@ -25,6 +26,14 @@ output:
     [Relu] Quant                                    → requant
     any elementwise chain ending in Quant           → lut (table computed by
                                                       executing the chain)
+    Add of two tensors [Relu] [Quant]               → add (scales aligned to a
+                                                      common unit, requantised)
+    Concat of tensors along the channel axis        → concat
+
+A tensor read by several nodes is broadcast to them; every input of an
+``add`` / ``concat`` goes through a ``fifo`` stage (inserted at the end,
+depth chosen by the plan, see ``digitalify.ir.dag``) so that the branches
+can wait for each other.
 
 Tensors are streams: an image ``(C, H, W)`` (or a sequence ``(C, L)``) is
 streamed pixel by pixel as ``(H, W, C)``; anything else is one vector beat.
@@ -42,14 +51,16 @@ Mul / Add by constants) and output scale ``s_y[j]``:
 ``Quant`` the accumulator itself is the output.
 
 Limitations (``UnsupportedOperatorError`` / ``QONNXImportError``): single
-input / output, no branching, zero-points 0, per-tensor activation scales
-where activations are mixed (MatMul, Conv), no dilation, 1-bit bipolar
-quantisation not mapped.
+input / output, every branch must reach the output, Add / Concat of tensors
+of the same shape (no broadcasting; Concat on channels only), zero-points
+0, per-tensor activation scales where activations are mixed (MatMul, Conv),
+no dilation, 1-bit bipolar quantisation not mapped.
 """
 
 from __future__ import annotations
 
 import copy
+import math
 import os
 from dataclasses import dataclass, replace
 from fractions import Fraction
@@ -61,6 +72,7 @@ from onnx import helper
 
 from digitalify.backend.vhdl.naming import vhdl_identifier
 from digitalify.exceptions import QONNXImportError, UnsupportedOperatorError
+from digitalify.ir.dag import insert_fifos
 from digitalify.ir.graph import IRGraph
 from digitalify.ir.node import IRNode
 from digitalify.ir.types import IntType
@@ -81,6 +93,11 @@ _ELEMENTWISE_OPS = {
 
 # Bound on accumulator width so the int64 reference model cannot overflow.
 _MAX_ACC_BITS = 62
+
+# Add of two tensors: the input scales are aligned to a common unit exactly
+# when the integer factors stay below 2**MAX_ALIGN_BITS; otherwise a Quant
+# after the Add is required and the factors approximate the scale ratios.
+MAX_ALIGN_BITS = 16
 
 # Largest input range (values per channel) turned into a lookup table.
 MAX_LUT_ENTRIES = 4096
@@ -318,13 +335,10 @@ def _hw(spatial_dims) -> tuple[int, int]:
 
 
 def _single_consumer(mw, tensor: str):
+    """The node reading *tensor*, or None when no node or several do (a
+    branch: fusion stops there and the stream is broadcast)."""
     consumers = mw.find_consumers(tensor) or []
-    if len(consumers) > 1:
-        raise UnsupportedOperatorError(
-            "branch", consumers[0].name,
-            f"Tensor '{tensor}' feeds {len(consumers)} nodes; only chains are supported.",
-        )
-    return consumers[0] if consumers else None
+    return consumers[0] if len(consumers) == 1 else None
 
 
 def _ints(node, name, default):
@@ -357,15 +371,20 @@ class _Builder:
         self.counters[op] = idx + 1
         return f"{op}_{idx}"
 
-    def add(self, op: str, x: _Tensor, out_stream, out_dtype: IntType, attrs: dict,
+    def add(self, op: str, x, out_stream, out_dtype: IntType, attrs: dict,
             onnx_node: str | None = None) -> str:
+        """Append a stage reading tensor *x* (a list of tensors for a join)."""
+        xs = list(x) if isinstance(x, (list, tuple)) else [x]
         name = self.new_name(op)
         if onnx_node:
             attrs = {**attrs, "onnx_node": onnx_node}
+        if len(xs) > 1:
+            attrs = {**attrs, "input_dtypes": [t.dtype for t in xs],
+                     "input_shapes": [tuple(int(d) for d in t.stream) for t in xs]}
         self.ir.add_node(IRNode(
-            name=name, op_type=op, input_names=[x.src],
-            input_shape=tuple(int(d) for d in x.stream), output_shape=tuple(int(d) for d in out_stream),
-            input_dtype=x.dtype, output_dtype=out_dtype, attrs=attrs,
+            name=name, op_type=op, input_names=[t.src for t in xs],
+            input_shape=tuple(int(d) for d in xs[0].stream), output_shape=tuple(int(d) for d in out_stream),
+            input_dtype=xs[0].dtype, output_dtype=out_dtype, attrs=attrs,
         ))
         return name
 
@@ -505,7 +524,7 @@ class _Builder:
         """Fuse [Add|Sub|Mul|Div const | BatchNorm]... [Relu] [Quant] after a MatMul / Conv."""
         mw = self.mw
         out_f = q_w.shape[0]
-        s_x = to_fraction(x.uniform_scale(f"Node '{node.name}'"))
+        q_w, s_x = self._input_unit(node, x, q_w)
 
         # ---- affine chain: real = a · (s_x·s_w·Σwx) + b ----------------------
         a = [Fraction(1)] * out_f
@@ -657,6 +676,23 @@ class _Builder:
         return _Tensor(cur, self.shape_of(cur), out_stream, x.spatial or out_hw != (1, 1),
                        out_dtype, lo, hi, out_scale, src)
 
+    @staticmethod
+    def _input_unit(node, x: _Tensor, q_w):
+        """Per-tensor scale of the input of a linear stage.  Per-channel input
+        scales (e.g. after a Concat of differently quantised tensors) that are
+        small integer multiples of a common step are folded into the weight
+        columns; returns ``(weights, step)``."""
+        if np.all(x.scale == x.scale[0]):
+            return q_w, to_fraction(float(x.scale[0]))
+        fr = [to_fraction(v) for v in x.scale]
+        den = math.lcm(*(v.denominator for v in fr))
+        nums = [v.numerator * (den // v.denominator) for v in fr]
+        g = math.gcd(*nums)
+        m = np.array([n // g for n in nums], dtype=np.int64)
+        if int(m.max()).bit_length() > MAX_ALIGN_BITS:
+            x.uniform_scale(f"Node '{node.name}'")              # raises the usual error
+        return np.asarray(q_w, dtype=np.int64) * m[None, :], Fraction(g, den)
+
     def _use_thresholds(self, qp: _QuantParams, exact: bool, stage: str) -> bool:
         choice = self.thresholds_of.get(stage, self.thresholds)
         if choice is False or qp.bits > MAX_THRESHOLD_BITS:
@@ -797,6 +833,138 @@ class _Builder:
         # A vector (or a 1x1 image) stays one beat.
         return replace(x, name=node.output[0], onnx_shape=new_shape, spatial=False)
 
+    # ---- joins ------------------------------------------------------------------
+
+    def _same_layout(self, node, xs: list, what: str, channels: bool = True) -> None:
+        a = xs[0]
+        for b in xs[1:]:
+            same_hw = tuple(a.stream[:2]) == tuple(b.stream[:2])
+            if not same_hw or a.spatial != b.spatial or (channels and a.channels != b.channels):
+                raise UnsupportedOperatorError(
+                    node.op_type, node.name,
+                    f"{what} of tensors streamed as {a.stream} and {b.stream}: the inputs must have "
+                    "the same shape (no broadcasting).")
+            if channels and ((a.perm is None) != (b.perm is None)
+                             or (a.perm is not None and not np.array_equal(a.perm, b.perm))):
+                raise UnsupportedOperatorError(node.op_type, node.name,
+                                               f"{what} of tensors flattened in different orders.")
+
+    def add_tensors(self, node, xs: list) -> _Tensor:
+        """Add of K tensors [Relu] [Quant] → one ``add`` stage.
+
+        Per channel, the input scales are written as integer multiples of a
+        common step u: ``s_k = mult_k · u``, so ``acc = Σ mult_k · q_k`` is
+        exact with scale u; a following Quant requantises it like a linear
+        stage.  Unrelated scales (factors of more than ``MAX_ALIGN_BITS``
+        bits) need that Quant: the factors then approximate ``s_k / s_y``
+        with ``max_mult_bits`` of precision."""
+        mw = self.mw
+        shapes = {self.shape_of(t) for t in node.input if t}
+        if len(shapes) != 1:
+            raise UnsupportedOperatorError("Add", node.name,
+                                           f"Inputs of shapes {sorted(shapes)}: broadcasting is not supported.")
+        self._same_layout(node, xs, "Add")
+        c = xs[0].channels
+        cur = node.output[0]
+        nxt = _single_consumer(mw, cur)
+        relu = False
+        if nxt is not None and nxt.op_type == "Relu":
+            relu, cur = True, nxt.output[0]
+            nxt = _single_consumer(mw, cur)
+        qp = None
+        if nxt is not None and nxt.op_type in ("Quant", "BipolarQuant") and nxt.input[0] == cur:
+            qp = _quant_params(mw, nxt)
+            cur = nxt.output[0]
+
+        scales = [[to_fraction(v) for v in x.scale] for x in xs]
+        mult = np.zeros((len(xs), c), dtype=object)
+        unit = []
+        for ch in range(c):
+            s = [sk[ch] for sk in scales]
+            den = math.lcm(*(v.denominator for v in s))
+            nums = [v.numerator * (den // v.denominator) for v in s]
+            g = math.gcd(*nums)
+            unit.append(Fraction(g, den))
+            for k, nk in enumerate(nums):
+                mult[k, ch] = nk // g
+        exact = max(int(m) for m in mult.reshape(-1)).bit_length() <= MAX_ALIGN_BITS
+        requant = None
+        if qp is not None:
+            s_y = _per_channel(qp.scale, self._onnx_channels(xs[0]), f"Scale of Quant node '{nxt.name}'")
+            s_y = [to_fraction(v) for v in self._stream_channels(xs[0], s_y)]
+            if exact:
+                requant = self._requant_params(qp, [unit[ch] / s_y[ch] for ch in range(c)])
+            else:
+                shifts = []
+                for ch in range(c):
+                    ratios = [scales[k][ch] / s_y[ch] for k in range(len(xs))]
+                    _, n_, _ = requant_multiplier(max(ratios), self.max_mult_bits)
+                    shifts.append(n_)
+                    for k, r in enumerate(ratios):
+                        mult[k, ch] = max(1, round(r * (1 << n_)))
+                requant = {"multiplier": np.ones(c, dtype=np.int64), "shift": np.array(shifts, dtype=np.int64),
+                           "rounding": normalize_rounding(qp.rounding), "clip_min": qp.qmin,
+                           "clip_max": qp.qmax, "exact": False}
+        elif not exact:
+            raise QONNXImportError(
+                f"Add '{node.name}': the input scales have no small common unit "
+                f"(e.g. {[float(sk[0]) for sk in scales]}); quantise the sum with a Quant node after "
+                "the Add, or give both inputs the same quantiser.")
+        mult = mult.astype(np.int64)
+
+        # accumulator: every term and partial sum must fit
+        lo = hi = 0
+        t_lo = np.zeros(c, dtype=np.int64)
+        t_hi = np.zeros(c, dtype=np.int64)
+        for k, x in enumerate(xs):
+            t_lo = t_lo + mult[k] * x.lo
+            t_hi = t_hi + mult[k] * x.hi
+            lo = min(lo, int((mult[k] * x.lo).min()), int(t_lo.min()))
+            hi = max(hi, int((mult[k] * x.hi).max()), int(t_hi.max()))
+        if IntType.for_range(lo, hi, signed=True).bits > _MAX_ACC_BITS:
+            raise QONNXImportError(f"Add '{node.name}': accumulator would exceed {_MAX_ACC_BITS} bits.")
+        acc_dtype = IntType.for_range(lo, hi, signed=True)
+        a_lo, a_hi = int(t_lo.min()), int(t_hi.max())
+        if relu:
+            a_lo, a_hi = max(a_lo, 0), max(a_hi, 0)
+        if requant is not None:
+            out_dtype = qp.dtype
+            o_lo, o_hi = (max(qp.qmin, 0) if relu else qp.qmin), qp.qmax
+            out_scale = np.array([float(v) for v in s_y])
+        else:
+            out_dtype = IntType.for_range(a_lo, a_hi)
+            o_lo, o_hi = a_lo, a_hi
+            out_scale = np.array([float(u) for u in unit])
+        src = self.add("add", xs, xs[0].stream, out_dtype,
+                       {"mult": mult, "acc_dtype": acc_dtype, "relu": relu, "requant": requant}, node.name)
+        return replace(xs[0], name=cur, onnx_shape=self.shape_of(cur), dtype=out_dtype, lo=o_lo, hi=o_hi,
+                       scale=out_scale, src=src)
+
+    def concat(self, node, xs: list) -> _Tensor:
+        """Concat along the channel axis → one ``concat`` stage."""
+        rank = len(self.shape_of(node.input[0])) + 1
+        axis = int(_attr(node, "axis", 1))
+        axis = axis + rank if axis < 0 else axis
+        if axis != 1:
+            raise UnsupportedOperatorError("Concat", node.name,
+                                           f"Concat on axis {axis}: only the channel axis (1) is supported.")
+        self._same_layout(node, xs, "Concat", channels=False)
+        h, w = xs[0].stream[:2]
+        ch = sum(x.channels for x in xs)
+        lo, hi = min(x.lo for x in xs), max(x.hi for x in xs)
+        dtype = IntType.for_range(lo, hi)
+        perm = None
+        if any(x.perm is not None for x in xs):
+            parts, off = [], 0
+            for x in xs:
+                parts.append((x.perm if x.perm is not None else np.arange(x.channels)) + off)
+                off += x.channels
+            perm = np.concatenate(parts)
+        src = self.add("concat", xs, (h, w, ch), dtype, {}, node.name)
+        out = node.output[0]
+        return _Tensor(out, self.shape_of(out), (h, w, ch), xs[0].spatial, dtype, lo, hi,
+                       np.concatenate([x.scale for x in xs]), src, perm)
+
     # ---- elementwise chains ----------------------------------------------------
 
     def elementwise(self, node, x: _Tensor) -> _Tensor:
@@ -928,9 +1096,22 @@ def _network_input(mw) -> _Tensor:
     shape = _strip_batch(mw.get_tensor_shape(in_name))
     first = _single_consumer(mw, in_name)
 
+    def feeds_spatial(tensor: str) -> bool:
+        """True if *tensor* reaches an image op, through elementwise ops and joins."""
+        todo, seen = [tensor], set()
+        while todo:
+            t = todo.pop()
+            for n in mw.find_consumers(t) or []:
+                if n.op_type in _SPATIAL_OPS:
+                    return True
+                if (n.op_type in _ELEMENTWISE_OPS or n.op_type in ("Concat", "Identity")) \
+                        and n.name not in seen:
+                    seen.add(n.name)
+                    todo.extend(n.output[:1])
+        return False
+
     def make(name, dtype, lo, hi, scale):
-        nxt = _single_consumer(mw, name)
-        spatial = len(shape) in (2, 3) and nxt is not None and nxt.op_type in _SPATIAL_OPS
+        spatial = len(shape) in (2, 3) and feeds_spatial(name)
         if spatial:
             h, w = _hw(shape[1:])
             stream = (h, w, int(shape[0]))
@@ -1015,6 +1196,7 @@ def from_qonnx(
     """
     mw = load_qonnx(model)
     out_name = mw.graph.output[0].name
+    in_name = mw.graph.input[0].name
     x = _network_input(mw)
 
     ir = IRGraph(
@@ -1028,34 +1210,74 @@ def from_qonnx(
     )
     b = _Builder(mw, ir, max_mult_bits, max_bias_frac_bits, thresholds)
 
-    while x.name != out_name:
-        node = _single_consumer(mw, x.name)
-        if node is None:
-            raise QONNXImportError(f"Tensor '{x.name}' is a dead end before the graph output.")
+    # Visit the nodes in topological order; a builder method may fuse a chain
+    # of single-consumer nodes after the one it is given.
+    avail = {x.name: x}
+    done = set()
+    if x.name != in_name:
+        done.add(mw.find_producer(x.name).name)          # the input Quant
+    for node in mw.graph.node:
+        if node.name in done:
+            continue
+        dynamic = [t for t in node.input if t and (t in avail or _constant(mw, t)[0] is None)]
+        if not dynamic:
+            continue                                   # weight quantiser or other constant
+        missing = [t for t in dynamic if t not in avail]
+        if missing:
+            raise QONNXImportError(f"Node '{node.name}' ({node.op_type}) reads {missing}, which no "
+                                   "mapped stage produces.")
+        xs = [avail[t] for t in dynamic]
         op = node.op_type
-
-        if op in _PASSTHROUGH_OPS:
-            x = b.reshape(node, x)
+        if len(xs) > 1:
+            if op == "Add":
+                y = b.add_tensors(node, xs)
+            elif op == "Concat":
+                y = b.concat(node, xs)
+            else:
+                raise UnsupportedOperatorError(op, node.name, f"{op} of {len(xs)} tensors is not mapped "
+                                               "(only Add and Concat join branches).")
+        elif op in _PASSTHROUGH_OPS:
+            y = b.reshape(node, xs[0])
         elif op in ("MatMul", "Gemm"):
-            x = b.linear(node, x)
+            y = b.linear(node, xs[0])
         elif op == "Conv":
-            x = b.conv(node, x)
+            y = b.conv(node, xs[0])
         elif op in ("MaxPool", "AveragePool"):
-            x = b.pool(node, x)
+            y = b.pool(node, xs[0])
         elif op in ("GlobalAveragePool", "GlobalMaxPool"):
-            x = b.global_pool(node, x)
+            y = b.global_pool(node, xs[0])
         elif op == "Pad":
-            x = b.pad(node, x)
+            y = b.pad(node, xs[0])
+        elif op == "Concat":
+            y = replace(xs[0], name=node.output[0], onnx_shape=b.shape_of(node.output[0]))
         elif op in _ELEMENTWISE_OPS:
-            x = b.elementwise(node, x)
+            y = b.elementwise(node, xs[0])
         else:
             raise UnsupportedOperatorError(op, node.name)
+        # mark the fused chain: single consumers from this node's output to y
+        done.add(node.name)
+        t = node.output[0]
+        while t != y.name:
+            nxt = _single_consumer(mw, t)
+            if nxt is None:
+                break
+            done.add(nxt.name)
+            t = nxt.output[0]
+        avail[y.name] = y
 
+    if out_name not in avail:
+        raise QONNXImportError(f"The graph output '{out_name}' is not produced by the mapped stages.")
+    x = avail[out_name]
     if not ir.nodes:
         raise QONNXImportError("The model contains no computation to map to hardware.")
+    dead = [n.name for n in ir.nodes if n.name != x.src and not ir.consumers(n.name)]
+    if dead or x.src != ir.nodes[-1].name:
+        raise QONNXImportError(f"Stage(s) {dead} do not reach the graph output: every branch must "
+                               "end in the output.")
 
     ir.output_shape = x.onnx_shape
     ir.output_stream = x.stream
     ir.output_dtype = x.dtype
     ir.output_scale = np.tile(np.asarray(x.scale, dtype=np.float64), x.pixels)
+    insert_fifos(ir)
     return ir

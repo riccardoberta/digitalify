@@ -77,6 +77,21 @@ class IRNode:
         ``requant``: ``multiplier``, ``shift`` (int arrays, per channel),
         ``rounding`` (str), ``clip_min`` / ``clip_max`` (int), ``exact``
         (bool), ``relu`` (bool, applied before scaling).
+
+        ``add`` (elementwise sum of K inputs of the same stream shape):
+          - ``mult`` : int64 array ``(K, C)``, positive: input scales in units
+            of a common step, ``acc[c] = Σ_k mult[k][c] · x_k[c]``
+          - ``acc_dtype`` : IntType of ``acc``
+          - ``relu`` : bool — ``max(0, acc)``
+          - ``requant`` : dict or None, as for ``linear`` (per channel)
+
+        ``concat``: no attributes; the output beat is the input beats one
+        after the other (channel axis), each element resized to the output
+        type.
+
+        ``fifo``: ``lag`` (int) — beats this branch must hold so that the
+        join after it cannot deadlock (see :mod:`digitalify.ir.dag`); the
+        depth itself is a plan knob.
     """
 
     name: str
@@ -97,6 +112,16 @@ class IRNode:
     def out_features(self) -> int:
         """Elements per output beat (C of the output stream)."""
         return int(self.output_shape[-1])
+
+    @property
+    def input_dtypes(self) -> list[IntType]:
+        """Type of every input (one entry per ``input_names``)."""
+        return list(self.attrs.get("input_dtypes") or [self.input_dtype])
+
+    @property
+    def input_shapes(self) -> list[tuple[int, int, int]]:
+        """Stream shape of every input (one entry per ``input_names``)."""
+        return [tuple(s) for s in (self.attrs.get("input_shapes") or [self.input_shape])]
 
     @property
     def in_pixels(self) -> int:

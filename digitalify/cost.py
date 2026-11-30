@@ -15,7 +15,9 @@ DSPs and block RAMs follow the inference rules observed in those syntheses:
   operand widths and the device's DSP multiplier;
 * a line buffer of at least ``bram_min_bits`` goes to block RAM (with
   several line buffers, only the one read through the window register
-  does; the others are LUTRAM); weight ROMs stay in LUTs.
+  does; the others are LUTRAM); weight ROMs stay in LUTs;
+* a branch FIFO uses block RAM or LUTRAM by :func:`fifo_in_bram`, which the
+  generator imposes with ``ram_style``.
 
 >>> from digitalify.cost import estimate_resources
 >>> est = estimate_resources(ir, plan)
@@ -85,6 +87,20 @@ def lutram(depth: int, width: int) -> float:
     return width * (1 if depth <= 16 else 2 * math.ceil(depth / 64))
 
 
+def fifo_lutram(depth: int, width: int) -> float:
+    """LUTs of a FIFO memory in LUTRAM: one write and one read port map to
+    RAM32M primitives, 6 bits x 32 words per 4 LUTs (measured: 0.67 LUT per
+    bit per 32 words, a little less beyond 64 words)."""
+    return width * (2 / 3) * math.ceil(depth / 32)
+
+
+def fifo_in_bram(depth: int, width: int) -> bool:
+    """Memory of a branch FIFO: block RAM when it is deeper than one LUTRAM
+    (64 words) and holds at least half a RAMB18, LUTRAM otherwise.  The
+    generator forces the choice with ``ram_style``, so the model matches."""
+    return depth > 64 and depth * width >= 9216
+
+
 def _is_dsp(a: int, b: int, rules: Rules) -> bool:
     return min(a, b) > 2 and a * b > rules.dsp_min_product
 
@@ -131,6 +147,40 @@ def stage_features(node, plan=None, device=None, rules: Rules | None = None) -> 
         f["table_lut"] = float(node.in_features * lut_rom(2 ** xb, yb))
     elif op in ("relu", "requant"):
         f["elem_bits"] = float(node.in_features * xb)
+    elif op == "add":
+        f.update(_add_features(node))
+    elif op == "concat":
+        f["reg_bits"] = float(out_bits)
+    elif op == "fifo":
+        depth = int(plan.nodes[node.name]["depth"]) if plan is not None and node.name in plan.nodes \
+            else int(node.attrs.get("depth", node.attrs.get("lag", 0)))
+        if depth <= 0:                                   # wired through: no hardware
+            return {"dsps": 0.0, "brams": 0.0}
+        f["skid_bits"] = 0.0                             # no skid buffer: its own output register
+        f["reg_bits"] = float(out_bits)
+        f["fifo_ctrl"] = float(3 * math.ceil(math.log2(depth + 1)))
+        if fifo_in_bram(depth, out_bits):
+            f["brams"] = bram_tiles(depth, out_bits)
+        else:
+            f["fifo_lut"] = fifo_lutram(depth, out_bits)
+    return f
+
+
+def _add_features(node) -> dict[str, float]:
+    a = node.attrs
+    mult = np.asarray(a["mult"], dtype=np.int64)
+    aw = a["acc_dtype"].bits
+    c = node.out_features
+    # shift-add terms per channel: one per non-zero CSD digit of each factor
+    terms = sum(csd_digits(int(m)) for m in mult.reshape(-1))
+    f = {"add_bits": float((terms - c) * aw), "reg_bits": float(c * node.output_dtype.bits)}
+    rq = a.get("requant")
+    if rq is not None:
+        mults = [int(m) for m in rq["multiplier"]]
+        mb = max(m.bit_length() for m in mults) + 1
+        pw = max(aw + mb, max(int(v) for v in rq["shift"]) + 2)
+        f["rq_bits"] = float(c * pw)
+        f["rq_cmul_bits"] = float(sum(csd_digits(m) for m in mults) * aw)
     return f
 
 

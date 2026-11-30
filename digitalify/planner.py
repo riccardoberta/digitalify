@@ -14,14 +14,25 @@ A :class:`Plan` says, for each stage of a network, how it is built:
                      fixed-point multiplier (False).
 ``pool`` stages
     ``pipeline``   — ``["pool"]`` registers halfway through the window tree.
+``fifo`` stages
+    ``depth``      — beats the FIFO holds; 0 removes it.  In front of every
+                     input of an ``add`` / ``concat``: what the branch holds
+                     while the others catch up (the data they wait for in
+                     line buffers, plus their extra latency, so the join does
+                     not slow the network down); below the stage's ``lag``
+                     the network can deadlock (a note says so).  In front of
+                     a linear stage on an image: the windows that arrive in
+                     bursts (padding border, strides) while the folded stage
+                     is busy, so it never idles; 0 when it is parallel.
 
 :func:`make_plan` fills the knobs from a device profile and an objective; the
 user may edit any of them (in Python or in the saved JSON / YAML file) and
 build with the result.  Re-planning with ``keep=<edited plan>`` keeps every
 knob the user changed and re-balances the others around it.
 
-Estimates are exact for throughput (steady-state clocks per inference, from
-the folding) and latency (clocks, without stalls); LUT / FF / DSP / BRAM come
+Throughput is the steady-state clocks per inference of the slowest stage
+(from the folding; the FIFOs keep the simulated rate within about 2 % of it)
+and latency the clocks along the slowest path, without stalls; LUT / FF / DSP / BRAM come
 from the resource model calibrated on Vivado syntheses (:mod:`digitalify.cost`).
 
 The objective is a target throughput (``fps``), a resource budget
@@ -36,6 +47,7 @@ import json
 import os
 from dataclasses import dataclass, field
 
+from digitalify._version import get_version
 from digitalify.device import DEVICES, Device, get_device
 from digitalify.ir.graph import IRGraph
 from digitalify.operators.base import normalize_pipeline
@@ -43,8 +55,11 @@ from digitalify.operators.base import normalize_pipeline
 PLAN_VERSION = 1
 
 #: Knobs per stage type, and the pipeline stages each type accepts.
-KNOBS = {"linear": ("fold", "pipeline", "thresholds"), "pool": ("pipeline",)}
-STAGES_OF = {"linear": ("products", "tree", "acc", "mult", "round"), "pool": ("pool",)}
+KNOBS = {"linear": ("fold", "pipeline", "thresholds"), "pool": ("pipeline",), "fifo": ("depth",)}
+STAGES_OF = {"linear": ("products", "tree", "acc", "mult", "round"), "pool": ("pool",), "fifo": ()}
+
+#: Beats added to every suggested FIFO depth (rate jitter between branches).
+FIFO_MARGIN = 2
 
 
 @dataclass
@@ -60,7 +75,7 @@ class Plan:
         "budget": {resource: maximum} or None}``.
     nodes : dict[str, dict]
         ``{stage_name: {"op": ..., <knobs>..., "estimate": {...}}}`` for every
-        stage with knobs (``linear``, ``pool``).
+        stage with knobs (``linear``, ``pool``, ``fifo``).
     estimate : dict
         Whole-network figures: ``clocks_per_inference``, ``fps``,
         ``bottleneck``, ``latency_clocks``, ``multipliers``, ``resources``
@@ -103,6 +118,15 @@ class Plan:
         (stage names or types differ), a knob is malformed, or a fold does not
         divide the layer.  Returns ``self``."""
         planned = {n.name: n for n in ir.nodes if n.op_type in KNOBS}
+        missing = [n for n in planned if n not in self.nodes]
+        if missing and all(planned[n].op_type == "fifo" for n in missing):
+            # a plan saved before the network had these FIFOs: suggested depths
+            suggested = suggest_fifo_depths(ir, _handler_of(self))
+            for n in planned:
+                if n in missing:
+                    self.nodes[n] = {"op": "fifo", "depth": int(suggested.get(n, 0))}
+            self.nodes = {n: self.nodes[n] for n in planned if n in self.nodes} | \
+                         {n: k for n, k in self.nodes.items() if n not in planned}
         stale = sorted(set(self.nodes) ^ set(planned))
         if stale:
             raise ValueError(f"The plan does not match network '{ir.name}': stages {stale} are only in "
@@ -121,7 +145,7 @@ class Plan:
                         f"imported network has {'thresholds' if has else 'a multiplier'} there"
                         + (" (thresholds need a requantised output of at most 8 bits)."
                            if knobs["thresholds"] else "; import it with this plan's thresholds."))
-        self.notes = [n for n in self.notes if not n.startswith(("target", "estimated"))]
+        self.notes = [n for n in self.notes if not n.startswith(("target", "estimated", "fifo"))]
         _estimate(ir, self)
         return self
 
@@ -141,6 +165,8 @@ class Plan:
                 pe, simd = k["fold"]
                 fold = "parallel" if est.get("parallel") else f"{pe} x {simd}"
                 fold += ", thresholds" if k["thresholds"] else ""
+            elif k["op"] == "fifo":
+                fold = f"depth {k['depth']}"
             else:
                 fold = "-"
             rows.append((name, fold, f"{est.get('multipliers', '-')}",
@@ -175,6 +201,7 @@ class Plan:
         known = DEVICES.get(self.device.name)
         return {
             "digitalify_plan": PLAN_VERSION,
+            "digitalify_version": get_version(),
             "model": self.model,
             "device": self.device.name if known == self.device else self.device.to_dict(),
             "objective": dict(self.objective),
@@ -300,6 +327,8 @@ def make_plan(model, device=None, fps: float | None = None, clock_mhz: float | N
             knobs["fold"] = [out_f, in_f]
             knobs["pipeline"] = _linear_pipeline(node, dev)
             knobs["thresholds"] = node.attrs.get("thresholds") is not None
+        elif node.op_type == "fifo":
+            knobs["depth"] = int(node.attrs.get("lag", 0))      # sized after folding
         else:
             knobs["pipeline"] = ["pool"] if node.attrs["window"] >= 3 else []
         for k, v in fixed.get(node.name, {}).items():
@@ -315,10 +344,12 @@ def make_plan(model, device=None, fps: float | None = None, clock_mhz: float | N
                          f"({list(plan.nodes)}).")
 
     fixed_fold = {n for n, k in fixed.items() if "fold" in k}
+    fixed_depth = {n for n, k in fixed.items() if "depth" in k}
     _fold_for_throughput(ir, plan, fixed_fold)
     limit = caps if caps else (None if fps else device_caps(dev))
     if limit:
-        _fold_for_resources(ir, plan, fixed_fold, limit)
+        _fold_for_resources(ir, plan, fixed_fold, limit, fixed_depth)
+    _size_fifos(ir, plan, fixed_depth)
     _estimate(ir, plan)
     return plan
 
@@ -365,6 +396,10 @@ def _linear_pipeline(node, dev: Device) -> list[str]:
 
 def _validate_knobs(name: str, node, knobs: dict) -> None:
     op = node.op_type
+    if op == "fifo":
+        d = knobs.get("depth")
+        if not isinstance(d, int) or isinstance(d, bool) or d < 0:
+            raise ValueError(f"Stage '{name}': depth must be a non-negative integer, got {d!r}.")
     try:
         p = normalize_pipeline(list(knobs.get("pipeline", [])))
     except (ValueError, TypeError) as exc:
@@ -443,13 +478,15 @@ def _fold_to(ir: IRGraph, plan: Plan, fixed_fold: set, budget: int | None) -> No
         plan.nodes[node.name]["fold"] = list(best)
 
 
-def _fold_for_resources(ir: IRGraph, plan: Plan, fixed_fold: set, caps: dict) -> None:
+def _fold_for_resources(ir: IRGraph, plan: Plan, fixed_fold: set, caps: dict,
+                        fixed_depth: set = frozenset()) -> None:
     """Lower the throughput until the estimated resources fit *caps*: the
     smallest clocks-per-inference budget whose plan fits (binary search over
     the budgets the folds can reach)."""
     from digitalify.cost import estimate_resources
 
     def fits() -> bool:
+        _size_fifos(ir, plan, fixed_depth)
         tot = estimate_resources(ir, plan)["total"]
         return all(tot[r] <= cap for r, cap in caps.items())
 
@@ -485,19 +522,57 @@ def _fold_for_resources(ir: IRGraph, plan: Plan, fixed_fold: set, caps: dict) ->
         plan.notes.append(f"target {fps:,.0f}/s lowered to {clock * 1e6 / found:,.0f}/s to fit {what}.")
 
 
+def _handler_of(plan: Plan):
+    from digitalify.operators.registry import OPERATOR_REGISTRY
+
+    def handler(node):
+        return OPERATOR_REGISTRY[node.op_type](plan.pipeline_of(node.name), plan.fold_of(node.name),
+                                               plan.device)
+    return handler
+
+
+def suggest_fifo_depths(ir: IRGraph, handler_of) -> dict:
+    """Suggested depth of every ``fifo`` stage when each stage is built by
+    ``handler_of(node)``: the beats a branch holds while the join waits for
+    the others at the network's steady-state rate (data dependencies plus
+    the latency difference of the branches, see :mod:`digitalify.ir.dag`),
+    plus ``FIFO_MARGIN``; 0 where the branch never has to wait."""
+    from digitalify.ir.dag import fifo_depths, smoothing_depths
+
+    if not any(n.op_type == "fifo" for n in ir.nodes):
+        return {}
+    clocks = max(_stage_clocks(n, handler_of(n).folding) for n in ir.nodes)
+    per_beat = max(1.0, clocks / ir.in_pixels)
+    depths = fifo_depths(ir, lambda n: handler_of(n).node_latency(n) + 1, per_beat)
+    out = {name: d + FIFO_MARGIN if d > 0 else 0 for name, d in depths.items()}
+    service = {n.name: _stage_clocks(n, handler_of(n).folding) / max(n.in_pixels, n.out_pixels)
+               for n in ir.nodes if n.op_type == "linear"}
+    out.update(smoothing_depths(ir, service, float(clocks)))
+    return out
+
+
+def _size_fifos(ir: IRGraph, plan: Plan, fixed_depth: set) -> None:
+    suggested = suggest_fifo_depths(ir, _handler_of(plan))
+    for name, depth in suggested.items():
+        if name not in fixed_depth:
+            plan.nodes[name]["depth"] = int(depth)
+
+
 def _estimate(ir: IRGraph, plan: Plan) -> None:
     from digitalify.cost import RESOURCES, estimate_resources
-    from digitalify.operators.registry import OPERATOR_REGISTRY
+    from digitalify.ir.dag import arrival
 
     res = estimate_resources(ir, plan)
     clock = plan.objective["clock_mhz"]
-    worst, latency, mults = None, 0, 0
+    handler_of = _handler_of(plan)
+    lats = {n.name: 0 if n.op_type == "fifo" and not plan.nodes[n.name]["depth"]    # wired through
+            else handler_of(n).node_latency(n) + 1 for n in ir.nodes}               # core + skid buffer
+    latency = int(arrival(ir, lambda n: lats[n.name])[ir.nodes[-1].name])
+    worst, mults = None, 0
     for node in ir.nodes:
         fold = plan.fold_of(node.name)
         clocks = _stage_clocks(node, fold)
-        handler = OPERATOR_REGISTRY[node.op_type](plan.pipeline_of(node.name), fold, plan.device)
-        lat = handler.node_latency(node) + 1                # core + skid buffer
-        latency += lat
+        lat = lats[node.name]
         if worst is None or clocks > worst[1]:
             worst = (node.name, clocks)
         if node.name in plan.nodes:
@@ -507,6 +582,12 @@ def _estimate(ir: IRGraph, plan: Plan) -> None:
                 est["multipliers"] = fold[0] * fold[1]
                 est["parallel"] = tuple(fold) == (out_f, in_f)
                 mults += est["multipliers"]
+            elif node.op_type == "fifo":
+                depth, lag = plan.nodes[node.name]["depth"], int(node.attrs.get("lag", 0))
+                if depth < lag:
+                    plan.notes.append(f"fifo '{node.name}': depth {depth} is below {lag}, the beats its "
+                                      f"branch must hold while '{node.attrs.get('join')}' waits for the "
+                                      "others: the network can deadlock.")
             est.update(res["stages"][node.name])
             plan.nodes[node.name]["estimate"] = est
     fps = clock * 1e6 / worst[1]
