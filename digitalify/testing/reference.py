@@ -13,6 +13,9 @@ per sample) and is the specification its VHDL must match:
   pool         per-channel max / sum over a window beat
   global_pool  per-channel sum over all beats
   flatten      (H, W, C) → (1, 1, H·W·C), HWC order
+  unflatten    (1, 1, N) → (H, W, C): element (p, c) = x[order[p·C + c]]
+  upsample     each pixel → SH x SW block: copies (nearest), the pixel then
+               zeros (zeros), or slices dy·SW + dx of the beat (shuffle)
   lut          out = table[table_of[c]][x - in_lo]
   requant      out = clip(shift_round(x·m[c], n[c], R), lo, hi)
   add          acc[c] = Σ_k mult[k][c]·x_k[c];  relu?;  requant(acc) or acc
@@ -78,6 +81,24 @@ def _swg(x: np.ndarray, node: IRNode) -> np.ndarray:
     return out
 
 
+def _upsample(x: np.ndarray, node: IRNode) -> np.ndarray:
+    sh, sw = node.attrs["scale"]
+    n, h, w, c = x.shape
+    mode = node.attrs["mode"]
+    if mode == "nearest":
+        return np.repeat(np.repeat(x, sh, axis=1), sw, axis=2)
+    if mode == "zeros":
+        out = np.zeros((n, h * sh, w * sw, c), dtype=np.int64)
+        out[:, ::sh, ::sw, :] = x
+        return out
+    co = c // (sh * sw)                                  # shuffle: slice dy · SW + dx
+    return x.reshape(n, h, w, sh, sw, co).transpose(0, 1, 3, 2, 4, 5).reshape(n, h * sh, w * sw, co)
+
+
+def _unflatten(x: np.ndarray, node: IRNode) -> np.ndarray:
+    return x.reshape(x.shape[0], -1)[:, np.asarray(node.attrs["order"])]
+
+
 def _pool(x: np.ndarray, node: IRNode) -> np.ndarray:
     c = node.out_features
     win = x.reshape(*x.shape[:3], -1, c)               # (n, H, W, KH·KW, C)
@@ -124,6 +145,8 @@ _STAGES = {
     "pool": _pool,
     "global_pool": lambda x, node: x.sum(axis=(1, 2), keepdims=True),
     "flatten": lambda x, node: x.reshape(x.shape[0], 1, 1, -1),
+    "unflatten": _unflatten,
+    "upsample": _upsample,
     "lut": _lut,
     "requant": _requant_node,
     "fifo": lambda x, node: x,

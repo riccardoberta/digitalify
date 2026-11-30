@@ -15,7 +15,8 @@ DSPs and block RAMs follow the inference rules observed in those syntheses:
   operand widths and the device's DSP multiplier;
 * a line buffer of at least ``bram_min_bits`` goes to block RAM (with
   several line buffers, only the one read through the window register
-  does; the others are LUTRAM); weight ROMs stay in LUTs;
+  does; the others are LUTRAM); the line buffer of an upsampling stays in
+  LUTRAM; weight ROMs stay in LUTs;
 * a branch FIFO uses block RAM or LUTRAM by :func:`fifo_in_bram`, which the
   generator imposes with ``ram_style``.
 
@@ -188,6 +189,21 @@ def stage_features(node, plan=None, device=None, rules: Rules | None = None) -> 
         f["gp_bits"] = float(node.out_features * (xb + math.ceil(math.log2(max(2, node.in_pixels)))))
     elif op == "flatten":
         f["buf_bits"] = float((node.in_pixels - 1) * node.in_features * xb)
+    elif op == "unflatten":
+        f["unflat_bits"] = float((node.out_pixels - 1) * node.out_features * xb)
+    elif op == "upsample":
+        sh, sw = node.attrs["scale"]
+        mode = node.attrs["mode"]
+        _, w, _ = node.input_shape
+        in_bits = node.in_features * xb
+        if mode != "zeros":
+            lb = in_bits - (sw * node.out_features * xb if mode == "shuffle" else 0)   # rows dy > 0
+            if sh > 1:                       # one input row; Vivado keeps it in LUTRAM
+                f["lb_lut"] = lutram(w, lb)
+                f["lb_bits"] = float(w * lb)
+            f["up_bits"] = float((sw > 1) * in_bits + (mode == "shuffle") * in_bits)   # hold + slice mux
+        else:
+            f["up_bits"] = float(out_bits)
     elif op == "pad":
         f["mux_bits"] = float(node.in_features * xb)
     elif op == "lut":

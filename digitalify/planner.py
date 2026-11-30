@@ -364,6 +364,7 @@ def make_plan(model, device=None, fps: float | None = None, clock_mhz: float | N
     _size_fifos(ir, plan, fixed_depth)
     _assign_memory(ir, plan, fixed_memory, limit or {})
     _size_fifos(ir, plan, fixed_depth)          # block RAM adds latency to its stage
+    _check_flow(ir, plan, fixed_depth)
     _estimate(ir, plan)
     return plan
 
@@ -595,19 +596,20 @@ def suggest_fifo_depths(ir: IRGraph, handler_of) -> dict:
     the others at the network's steady-state rate (data dependencies plus
     the latency difference of the branches, see :mod:`digitalify.ir.dag`),
     plus ``FIFO_MARGIN``; 0 where the branch never has to wait."""
-    from digitalify.ir.dag import fifo_depths, smoothing_depths
+    from digitalify.ir.dag import fifo_depths, schedule, scheduled_depths, smoothing_depths
 
     if not any(n.op_type == "fifo" for n in ir.nodes):
         return {}
     clocks = max(_stage_clocks(n, handler_of(n).folding) for n in ir.nodes)
     per_beat = max(1.0, clocks / ir.in_pixels)
     depths = fifo_depths(ir, lambda n: handler_of(n).node_latency(n) + 1, per_beat)
-    out = {name: d + FIFO_MARGIN if d > 0 else 0 for name, d in depths.items()}
     service = {n.name: _stage_clocks(n, handler_of(n).folding) / max(n.in_pixels, n.out_pixels)
                for n in ir.nodes if n.op_type == "linear"}
-    out.update({name: d + FIFO_MARGIN if d > 0 else 0
-                for name, d in smoothing_depths(ir, service, float(clocks)).items()})
-    return out
+    sched = schedule(ir, service, float(clocks))
+    depths.update(smoothing_depths(ir, service, float(clocks), sched[0]))
+    for name, d in scheduled_depths(ir, service, float(clocks), sched).items():
+        depths[name] = max(depths.get(name, 0), d)
+    return {name: d + FIFO_MARGIN if d > 0 else 0 for name, d in depths.items()}
 
 
 def _size_fifos(ir: IRGraph, plan: Plan, fixed_depth: set) -> None:
@@ -615,6 +617,94 @@ def _size_fifos(ir: IRGraph, plan: Plan, fixed_depth: set) -> None:
     for name, depth in suggested.items():
         if name not in fixed_depth:
             plan.nodes[name]["depth"] = int(depth)
+
+
+#: Rounds of :func:`_check_flow` (each one simulates the network's handshakes).
+FLOW_ROUNDS = 12
+#: Smallest growth (words) of a FIFO that :func:`_check_flow` tries to give back.
+FLOW_GIVE_BACK = 16
+
+
+def _check_flow(ir: IRGraph, plan: Plan, fixed_depth: set) -> None:
+    """Check the FIFO depths with a clock-by-clock model of the handshakes
+    (:mod:`digitalify.ir.flowsim`) and deepen those that hold the network
+    back.
+
+    The depths of :func:`suggest_fifo_depths` come from models of one join
+    or one window chain at a time.  A long branch of folded stages and
+    upsamplings, or a broadcast whose other reader is full, can still stall
+    a stage with no slack.  While the simulated clocks per inference exceed
+    the slowest stage's, every FIFO that was full, and every absent one
+    (depth 0) whose producer was held up, gets deeper.  The fastest depths
+    found are kept, and the FIFOs deepened by ``FLOW_GIVE_BACK`` words or
+    more go back to their first depths, a group at a time, wherever the
+    network keeps that rate without the extra words."""
+    from digitalify.ir.flowsim import simulate_flow
+
+    fifos = [n for n in ir.nodes if n.op_type == "fifo" and n.name not in fixed_depth]
+    if not fifos:
+        return
+    handler_of = _handler_of(plan)
+    period = max(_stage_clocks(n, handler_of(n).folding) for n in ir.nodes)
+
+    def run():
+        depths = {n: int(k["depth"]) for n, k in plan.nodes.items() if k["op"] == "fifo"}
+        r = simulate_flow(ir, handler_of, depths)
+        return r, (r.interval or 0) <= period
+
+    first = {n.name: int(plan.nodes[n.name]["depth"]) for n in fifos}
+
+    def depths_now():
+        return {n.name: int(plan.nodes[n.name]["depth"]) for n in fifos}
+
+    def set_depths(d):
+        for name, v in d.items():
+            plan.nodes[name]["depth"] = v
+
+    r, ok = run()
+    best = (r.interval or 0, depths_now())
+    for _ in range(FLOW_ROUNDS):
+        if ok:
+            break
+        grow = [n.name for n in fifos
+                if r.full.get(n.name, 0) > 0
+                or (plan.nodes[n.name]["depth"] == 0 and r.held.get(n.input_names[0], 0) > 0)]
+        if not grow:
+            break
+        for name in grow:
+            d = int(plan.nodes[name]["depth"])
+            plan.nodes[name]["depth"] = max(d + d // 2, d + FIFO_MARGIN + 2)
+        r, ok = run()
+        if (r.interval or 0) < best[0]:
+            best = (r.interval or 0, depths_now())
+    set_depths(best[1])
+    target = max(period, best[0])
+
+    def holds():
+        r_ = simulate_flow(ir, handler_of, {n: int(k["depth"]) for n, k in plan.nodes.items()
+                                            if k["op"] == "fifo"})
+        return (r_.interval or 0) <= target
+
+    def give_back(names):
+        """Back to the first depths, a group at a time: the whole group if
+        the network keeps its rate, otherwise each half."""
+        keep = {n: plan.nodes[n]["depth"] for n in names}
+        set_depths({n: first[n] for n in names})
+        if holds():
+            return
+        set_depths(keep)
+        if len(names) > 1:
+            give_back(names[:len(names) // 2])
+            give_back(names[len(names) // 2:])
+
+    grown = sorted((n for n in first if plan.nodes[n]["depth"] >= first[n] + FLOW_GIVE_BACK),
+                   key=lambda n: plan.nodes[n]["depth"] - first[n])
+    if grown:
+        give_back(grown)
+    if best[0] > period:
+        plan.notes.append(f"the FIFOs leave the network at {best[0]:,.0f} clocks per inference in a "
+                          f"clock-by-clock simulation of its handshakes, above the {period:,} of its "
+                          "slowest stage.")
 
 
 def _estimate(ir: IRGraph, plan: Plan) -> None:

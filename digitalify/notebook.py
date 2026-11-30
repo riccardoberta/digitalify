@@ -240,7 +240,7 @@ class PlanEditor:
                                                description="depth", layout=w.Layout(width="160px"))
                 before = node.attrs.get("join") or node.attrs.get("feeds") or node.attrs.get("border", "")
                 hint = (f"minimum {lag} (below: deadlock); 0 = no FIFO" if "join" in node.attrs
-                        else "keeps the producer going during a padding border; 0 = no FIFO"
+                        else "keeps the producer going during a padding border or a replayed row; 0 = no FIFO"
                         if "border" in node.attrs
                         else "smooths bursts for a folded stage; 0 = no FIFO")
                 row = [label, w.HTML(f"FIFO before <code>{before}</code>", layout=w.Layout(width="260px")),

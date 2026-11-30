@@ -88,7 +88,8 @@ from digitalify.quant import normalize_rounding, quant_thresholds, requant_multi
 _PASSTHROUGH_OPS = {"Flatten", "Reshape", "Identity", "Squeeze", "Unsqueeze"}
 
 # Ops that consume an image stream.
-_SPATIAL_OPS = {"Conv", "MaxPool", "AveragePool", "GlobalAveragePool", "GlobalMaxPool", "Pad"}
+_SPATIAL_OPS = {"Conv", "ConvTranspose", "MaxPool", "AveragePool", "GlobalAveragePool", "GlobalMaxPool",
+                "Pad", "Resize", "Upsample"}
 
 # Unary elementwise ops (optionally with constant operands) a LUT can absorb.
 _ELEMENTWISE_OPS = {
@@ -531,17 +532,130 @@ class _Builder:
         return self._linear_tail(node, win, w_full.reshape(c_out, -1), s_w_out, bias_f, (ho, wo),
                                  node.output[0])
 
-    def _linear_tail(self, node, x: _Tensor, q_w, s_w_out, bias_f, out_hw, cur: str) -> _Tensor:
-        """Fuse [Add|Sub|Mul|Div const | BatchNorm]... [Relu] [Quant] after a MatMul / Conv."""
+    def conv_transpose(self, node, x: _Tensor) -> _Tensor:
+        """ConvTranspose.  With kernel = stride and no padding every output
+        pixel comes from one input pixel: a linear stage on the input pixels
+        computes the whole SH x SW block (rows ``(dy, dx, o)``), then
+        ``upsample`` (shuffle) spreads it.  Otherwise: ``upsample`` (zeros:
+        zero insertion), pad ``K - 1 - P`` and a stride-1 convolution with
+        the flipped kernel."""
+        mw, op = self.mw, "ConvTranspose"
+        if not x.spatial:
+            raise UnsupportedOperatorError(op, node.name, "Expected an image / sequence input.")
+        wf, wq = _constant(mw, node.input[1])
+        if wf is None or wf.ndim not in (3, 4):
+            raise UnsupportedOperatorError(op, node.name, "Weights must be a constant 3-D / 4-D tensor.")
+        if int(_attr(node, "group", 1)) != 1:
+            raise UnsupportedOperatorError(op, node.name, "Grouped transposed convolutions are not supported.")
+        if _attr(node, "output_shape", None) is not None:
+            raise UnsupportedOperatorError(op, node.name, "output_shape is not supported; use pads and "
+                                           "output_padding.")
+        if str(_attr(node, "auto_pad", "NOTSET")) not in ("NOTSET", ""):
+            raise UnsupportedOperatorError(op, node.name, "auto_pad is not supported; use pads.")
+        nd = wf.ndim - 2
+        if any(d != 1 for d in _ints(node, "dilations", [1] * nd)):
+            raise UnsupportedOperatorError(op, node.name, "Dilated transposed convolutions are not supported.")
+        q_w, s_w = _integer_operand(wf, wq, "Weights", node.name)
+        axes = (1, 0, *range(2, wf.ndim))                 # ONNX (in, out, k...) → (out, in, k...)
+        q_w, s_w = q_w.transpose(axes), s_w.transpose(axes)
+        c_out, c_in = q_w.shape[:2]
+        if c_in != x.channels:
+            raise QONNXImportError(f"Node '{node.name}': the weights expect {c_in} input channels, the "
+                                   f"stream carries {x.channels}.")
+        s_w_out = s_w.reshape(c_out, -1)[:, 0]
+        if np.any(s_w.reshape(c_out, -1) != s_w_out[:, None]):
+            raise QONNXImportError(f"Node '{node.name}': weight scales must be per output channel.")
+        bias_f = None
+        if len(node.input) > 2 and node.input[2]:
+            bf, bq = _constant(mw, node.input[2])
+            if bf is None:
+                raise UnsupportedOperatorError(op, node.name, "The bias must be constant.")
+            bias_f = _dequantized(bf, bq)
+
+        kernel = [int(k) for k in wf.shape[2:]]
+        strides = _ints(node, "strides", [1] * nd)
+        pads = _ints(node, "pads", [0] * (2 * nd))
+        opad = _ints(node, "output_padding", [0] * nd)
+        q4 = q_w if nd == 2 else q_w[:, :, None, :]
+        sh, sw = strides if nd == 2 else (1, strides[0])
+        h, w, _ = x.stream
+        if kernel == strides and not any(pads) and not any(opad):
+            w_mat = q4.transpose(2, 3, 0, 1).reshape(sh * sw * c_out, c_in)
+            y = self._linear_tail(node, x, w_mat, np.tile(s_w_out, sh * sw), bias_f, (h, w),
+                                  node.output[0], rep=sh * sw)
+            out = (h * sh, w * sw, c_out)
+            src = self.add("upsample", y, out, y.dtype, {"scale": (sh, sw), "mode": "shuffle"}, node.name)
+            return replace(y, stream=out, src=src, scale=y.scale[:c_out], spatial=True)
+
+        cpads = ([k - 1 - p for k, p in zip(kernel, pads[:nd])]
+                 + [k - 1 - p + o - (s - 1) for k, p, o, s in zip(kernel, pads[nd:], opad, strides)])
+        if min(cpads) < 0:
+            raise UnsupportedOperatorError(op, node.name, f"pads {pads} (output_padding {opad}) with kernel "
+                                           f"{kernel} and stride {strides}: the equivalent convolution "
+                                           "would need a negative padding.")
+        if (sh, sw) != (1, 1):
+            z = (h * sh, w * sw, c_in)
+            src = self.add("upsample", x, z, x.dtype, {"scale": (sh, sw), "mode": "zeros"}, node.name)
+            x = replace(x, stream=z, src=src, lo=min(x.lo, 0), hi=max(x.hi, 0))
+        win, (ho, wo), _ = self._window(node, x, kernel, [1] * nd, cpads, 0, node.name)
+        w_full = q4[:, :, ::-1, ::-1].transpose(0, 2, 3, 1).reshape(c_out, -1)   # window order (kh, kw, c)
+        return self._linear_tail(node, win, w_full, s_w_out, bias_f, (ho, wo), node.output[0])
+
+    def resize(self, node, x: _Tensor) -> _Tensor:
+        """Resize / Upsample, nearest neighbour by integer factors → ``upsample``."""
+        op = node.op_type
+        if not x.spatial:
+            raise UnsupportedOperatorError(op, node.name, "Expected an image / sequence input.")
+        mode = str(_attr(node, "mode", "nearest"))
+        if mode != "nearest":
+            raise UnsupportedOperatorError(op, node.name, f"mode '{mode}': only nearest-neighbour "
+                                           "resizing is supported.")
+        dims_in = (1,) + tuple(x.onnx_shape)
+        dims_out = (1,) + self.shape_of(node.output[0])
+        if len(dims_in) != len(dims_out) or any(o % i for i, o in zip(dims_in, dims_out)):
+            raise UnsupportedOperatorError(op, node.name, f"{dims_in} → {dims_out}: only integer "
+                                           "scale factors are supported.")
+        factors = [o // i for i, o in zip(dims_in, dims_out)]
+        if factors[:2] != [1, 1]:
+            raise UnsupportedOperatorError(op, node.name, "Only the spatial axes can be resized.")
+        ctm = str(_attr(node, "coordinate_transformation_mode",
+                        "half_pixel" if op == "Resize" else "asymmetric"))
+        nm = str(_attr(node, "nearest_mode", "round_prefer_floor" if op == "Resize" else "floor"))
+        for n, f in zip(dims_in[2:], factors[2:]):
+            idx = _nearest_index(n, f, ctm, nm)
+            if idx is None or not np.array_equal(idx, np.arange(n * f) // f):
+                raise UnsupportedOperatorError(op, node.name, f"coordinate_transformation_mode '{ctm}' with "
+                                               f"nearest_mode '{nm}' does not repeat every pixel {f} times.")
+        sh, sw = (1, factors[2]) if len(factors) == 3 else (factors[2], factors[3])
+        y = replace(x, name=node.output[0], onnx_shape=self.shape_of(node.output[0]))
+        if (sh, sw) == (1, 1):
+            return y
+        out = (x.stream[0] * sh, x.stream[1] * sw, x.channels)
+        src = self.add("upsample", x, out, x.dtype, {"scale": (sh, sw), "mode": "nearest"}, node.name)
+        return replace(y, stream=out, src=src)
+
+    def _linear_tail(self, node, x: _Tensor, q_w, s_w_out, bias_f, out_hw, cur: str,
+                     rep: int = 1) -> _Tensor:
+        """Fuse [Add|Sub|Mul|Div const | BatchNorm]... [Relu] [Quant] after a MatMul / Conv.
+
+        *rep* > 1: the rows are *rep* groups of the ONNX output channels (a
+        transposed convolution computes every pixel of an upsampling block at
+        once), so per-channel constants are repeated *rep* times."""
         mw = self.mw
         out_f = q_w.shape[0]
+
+        def chan(values, what):
+            v = np.asarray(values).reshape(-1)
+            if rep > 1 and v.size * rep == out_f:
+                return np.tile(v, rep)
+            return _per_channel(v, out_f, what)
         q_w, s_x = self._input_unit(node, x, q_w)
 
         # ---- affine chain: real = a · (s_x·s_w·Σwx) + b ----------------------
         a = [Fraction(1)] * out_f
         b = [Fraction(0)] * out_f
         if bias_f is not None:
-            bv = _per_channel(bias_f, out_f, f"Bias of node '{node.name}'")
+            bv = chan(bias_f, f"Bias of node '{node.name}'")
             b = [Fraction(float(v)) for v in bv]
         nxt = _single_consumer(mw, cur)
         while nxt is not None:
@@ -551,7 +665,7 @@ class _Builder:
                 cf, cq = _constant(mw, other)
                 if cf is None or (op in ("Sub", "Div") and nxt.input[0] != cur):
                     break
-                c = [Fraction(float(v)) for v in _per_channel(_dequantized(cf, cq), out_f,
+                c = [Fraction(float(v)) for v in chan(_dequantized(cf, cq),
                                                               f"Constant of node '{nxt.name}'")]
                 if op == "Add":
                     b = [bj + cj for bj, cj in zip(b, c)]
@@ -572,8 +686,8 @@ class _Builder:
                 gamma, beta, mean, var = (np.asarray(v, dtype=np.float32).reshape(-1) for v in vals)
                 eps = np.float32(_attr(nxt, "epsilon", 1e-5))
                 k = (gamma / np.sqrt(var + eps)).astype(np.float32)
-                k = _per_channel(k, out_f, f"BatchNorm '{nxt.name}'")
-                off = _per_channel((beta - mean * k).astype(np.float32), out_f, f"BatchNorm '{nxt.name}'")
+                off = chan((beta - mean * k).astype(np.float32), f"BatchNorm '{nxt.name}'")
+                k = chan(k, f"BatchNorm '{nxt.name}'")
                 a = [aj * Fraction(float(kj)) for aj, kj in zip(a, k)]
                 b = [bj * Fraction(float(kj)) + Fraction(float(oj)) for bj, kj, oj in zip(b, k, off)]
             else:
@@ -636,7 +750,7 @@ class _Builder:
         requant = None
         if nxt is not None and nxt.op_type in ("Quant", "BipolarQuant") and nxt.input[0] == cur:
             qp = _quant_params(mw, nxt)
-            s_y = _per_channel(qp.scale, out_f, f"Scale of Quant node '{nxt.name}'")
+            s_y = chan(qp.scale, f"Scale of Quant node '{nxt.name}'")
             requant = self._requant_params(qp, [acc_unit[j] / to_fraction(s_y[j]) for j in range(out_f)])
             out_dtype = qp.dtype
             lo = max(qp.qmin, 0) if relu else qp.qmin
@@ -882,6 +996,22 @@ class _Builder:
             src = self.add("flatten", x, (1, 1, h * w * c), x.dtype, {}, node.name)
             return _Tensor(node.output[0], new_shape, (1, 1, h * w * c), False, x.dtype, x.lo, x.hi,
                            np.tile(x.scale, h * w), src, perm)
+        if len(new_shape) in (2, 3) and int(prod(new_shape[1:])) > 1 and _feeds_spatial(self.mw, node.output[0]):
+            # a vector that image ops read: one beat → H·W pixel beats.  Stream
+            # pixel p, channel c is ONNX element c·H·W + p of the image.
+            c, (h, w) = int(new_shape[0]), _hw(new_shape[1:])
+            n = h * w
+            where = np.arange(c * n) if x.perm is None else np.argsort(x.perm)
+            pp, cc = np.meshgrid(np.arange(n), np.arange(c), indexing="ij")
+            order = where[(cc * n + pp).reshape(-1)]
+            scale = x.scale[order].reshape(n, c)
+            if np.any(scale != scale[0]):
+                raise QONNXImportError(f"Node '{node.name}' ({node.op_type}): the vector has scales that "
+                                       "differ between the pixels of an image channel; quantise it per "
+                                       "tensor (or per image channel) before reshaping.")
+            src = self.add("unflatten", x, (h, w, c), x.dtype, {"order": order}, node.name)
+            return _Tensor(node.output[0], new_shape, (h, w, c), True, x.dtype, x.lo, x.hi,
+                           scale[0].astype(np.float64), src)
         # A vector (or a 1x1 image) stays one beat.
         return replace(x, name=node.output[0], onnx_shape=new_shape, spatial=False)
 
@@ -1142,28 +1272,59 @@ class _Builder:
 # Network input
 # ---------------------------------------------------------------------------
 
+def _feeds_spatial(mw, tensor: str) -> bool:
+    """True if *tensor* reaches an image op, through elementwise ops and joins."""
+    todo, seen = [tensor], set()
+    while todo:
+        t = todo.pop()
+        for n in mw.find_consumers(t) or []:
+            if n.op_type in _SPATIAL_OPS:
+                return True
+            if (n.op_type in _ELEMENTWISE_OPS or n.op_type in ("Concat", "Identity")) \
+                    and n.name not in seen:
+                seen.add(n.name)
+                todo.extend(n.output[:1])
+    return False
+
+
+def _nearest_index(n: int, factor: int, ctm: str, nearest_mode: str):
+    """Input index of every output position of a nearest-neighbour Resize
+    by *factor* along an axis of *n* pixels (ONNX formulas); None for an
+    unknown mode."""
+    out = n * factor
+    x = np.arange(out, dtype=np.float64)
+    if ctm in ("half_pixel", "pytorch_half_pixel"):
+        v = (x + 0.5) / factor - 0.5 if (out > 1 or ctm == "half_pixel") else np.zeros(out)
+    elif ctm == "asymmetric":
+        v = x / factor
+    elif ctm == "tf_half_pixel_for_nn":
+        v = (x + 0.5) / factor
+    elif ctm == "align_corners":
+        v = x * (n - 1) / (out - 1) if out > 1 else np.zeros(out)
+    else:
+        return None
+    tie = v - np.floor(v) == 0.5
+    if nearest_mode == "floor":
+        i = np.floor(v)
+    elif nearest_mode == "ceil":
+        i = np.ceil(v)
+    elif nearest_mode == "round_prefer_floor":
+        i = np.where(tie, np.floor(v), np.floor(v + 0.5))
+    elif nearest_mode == "round_prefer_ceil":
+        i = np.where(tie, np.ceil(v), np.floor(v + 0.5))
+    else:
+        return None
+    return np.clip(i, 0, n - 1).astype(np.int64)
+
+
 def _network_input(mw) -> _Tensor:
     """Quantised view of the graph input."""
     in_name = mw.graph.input[0].name
     shape = _strip_batch(mw.get_tensor_shape(in_name))
     first = _single_consumer(mw, in_name)
 
-    def feeds_spatial(tensor: str) -> bool:
-        """True if *tensor* reaches an image op, through elementwise ops and joins."""
-        todo, seen = [tensor], set()
-        while todo:
-            t = todo.pop()
-            for n in mw.find_consumers(t) or []:
-                if n.op_type in _SPATIAL_OPS:
-                    return True
-                if (n.op_type in _ELEMENTWISE_OPS or n.op_type in ("Concat", "Identity")) \
-                        and n.name not in seen:
-                    seen.add(n.name)
-                    todo.extend(n.output[:1])
-        return False
-
     def make(name, dtype, lo, hi, scale):
-        spatial = len(shape) in (2, 3) and feeds_spatial(name)
+        spatial = len(shape) in (2, 3) and _feeds_spatial(mw, name)
         if spatial:
             h, w = _hw(shape[1:])
             stream = (h, w, int(shape[0]))
@@ -1294,6 +1455,10 @@ def from_qonnx(
             y = b.linear(node, xs[0])
         elif op == "Conv":
             y = b.conv(node, xs[0])
+        elif op == "ConvTranspose":
+            y = b.conv_transpose(node, xs[0])
+        elif op in ("Resize", "Upsample"):
+            y = b.resize(node, xs[0])
         elif op in ("MaxPool", "AveragePool"):
             y = b.pool(node, xs[0])
         elif op in ("GlobalAveragePool", "GlobalMaxPool"):

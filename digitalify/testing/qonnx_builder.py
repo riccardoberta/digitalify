@@ -196,6 +196,12 @@ def make_cnn(
       ``relu`` (True), ``bits`` (output Quant bits; ``None`` = no Quant).
     * ``slice``: ``start`` (0), ``end``: Slice of the last axis (e.g. the
       "chomp" of a TCN, ``end=-n``, or its last time step, ``start=-1``).
+    * ``convt``: ConvTranspose: ``out``, ``kernel`` (2), ``stride`` (= kernel),
+      ``pad`` (0), ``output_padding`` (0), ``bias``, ``bn``, ``relu``, ``bits``
+      as for ``conv``.
+    * ``upsample``: Resize, nearest neighbour by ``scale`` (2); ``ctm`` and
+      ``nearest_mode`` (default "asymmetric" / "floor", as PyTorch exports).
+    * ``unflatten``: Reshape of a vector to ``shape`` (e.g. ``(C, H, W)``).
     * ``linear``: ``out``, ``bias``, ``relu``, ``bits`` - on a flat tensor.
     * ``maxpool`` / ``avgpool``: ``kernel`` (2), ``stride`` (= kernel), ``pad`` (0).
     * ``gap``: GlobalAveragePool.
@@ -269,6 +275,51 @@ def make_cnn(
                 nodes.append(helper.make_node("BatchNormalization", [x, *bn], [y], name=f"BN_{y}",
                                               epsilon=1e-5))
                 x = y
+        elif kind == "convt":
+            c_in, nd = shape[0], len(shape) - 1
+            c_out = spec["out"]
+            k, st = spec.get("kernel", 2), spec.get("stride", spec.get("kernel", 2))
+            pd, op_ = spec.get("pad", 0), spec.get("output_padding", 0)
+            s_w = pow2(3, 6)
+            w = rng.integers(-(2 ** (weight_bits - 1)) + 1, 2 ** (weight_bits - 1),
+                             size=(c_in, c_out, *([k] * nd))) * s_w
+            wq = quant(const(uid("W"), w), s_w, weight_bits, True, narrow=True)
+            ins = [x, wq]
+            if spec.get("bias", True):
+                ins.append(const(uid("b"), rng.integers(-32, 32, size=c_out) * s_w * 2.0 ** -3))
+            y = uid("convt")
+            nodes.append(helper.make_node(
+                "ConvTranspose", ins, [y], name=f"ConvT_{y}", kernel_shape=[k] * nd, strides=[st] * nd,
+                pads=[pd] * (2 * nd), output_padding=[op_] * nd))
+            shape = [c_out] + [(d - 1) * st - 2 * pd + k + op_ for d in shape[1:]]
+            x = y
+            if spec.get("bn"):
+                bn = [const(uid("bn"), v) for v in (
+                    rng.uniform(0.5, 1.5, c_out), rng.uniform(-0.5, 0.5, c_out),
+                    rng.uniform(-0.5, 0.5, c_out), rng.uniform(0.5, 2.0, c_out))]
+                y = uid("bn")
+                nodes.append(helper.make_node("BatchNormalization", [x, *bn], [y], name=f"BN_{y}",
+                                              epsilon=1e-5))
+                x = y
+        elif kind == "upsample":
+            s = spec.get("scale", 2)
+            nd = len(shape) - 1
+            y = uid("up")
+            scales = uid("scales")
+            inits.append(numpy_helper.from_array(np.array([1.0, 1.0] + [float(s)] * nd, dtype=np.float32),
+                                                 scales))
+            nodes.append(helper.make_node(
+                "Resize", [x, "", scales], [y], name=f"Resize_{y}", mode="nearest",
+                coordinate_transformation_mode=spec.get("ctm", "asymmetric"),
+                nearest_mode=spec.get("nearest_mode", "floor")))
+            return y, [shape[0]] + [d * s for d in shape[1:]]
+        elif kind == "unflatten":
+            new = list(spec["shape"])
+            y = uid("reshape")
+            sh = uid("shape")
+            inits.append(numpy_helper.from_array(np.array([1] + new, dtype=np.int64), sh))
+            nodes.append(helper.make_node("Reshape", [x, sh], [y], name=f"Reshape_{y}"))
+            return y, new
         elif kind == "linear":
             fin = int(np.prod(shape))
             fout = spec["out"]

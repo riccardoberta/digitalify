@@ -14,7 +14,7 @@ The generated testbench:
     not change;
   - a test tensor passes when all of its output beats match;
   - prints ``TB SUMMARY: X passed, Y failed`` and ``TB STATS: cycles=...
-    first_output=...`` (parsed by the GHDL runner), fails on a timeout,
+    first_output=... last_start=...`` (parsed by the GHDL runner), fails on a timeout,
     and stops the clock so the simulation ends on its own.
 """
 
@@ -221,6 +221,7 @@ begin
         variable n_fail     : natural := 0;
         variable tensor_ok  : boolean := true;
         variable first_out  : integer := -1;
+        variable last_start : integer := -1;
         variable stalled    : boolean := false;
         variable held_data  : std_logic_vector({out_bits - 1} downto 0);
         variable finished   : boolean := false;
@@ -240,6 +241,7 @@ begin
 
                 if out_valid = '1' and out_ready = '1' then
                     if first_out < 0 then first_out := cycle; end if;
+                    if oidx mod OUT_PER_T = 0 then last_start := cycle; end if;
                     if out_data /= EXPECTED(oidx) then
                         report "Beat " & integer'image(oidx) & " (test "
                             & integer'image(oidx / OUT_PER_T) & "): MISMATCH  got="
@@ -270,7 +272,8 @@ begin
                         n_fail := n_fail + (NUM_TESTS - n_pass - n_fail);
                     end if;
                     report "TB STATS: cycles=" & integer'image(cycle)
-                        & " first_output=" & integer'image(first_out) severity note;
+                        & " first_output=" & integer'image(first_out)
+                        & " last_start=" & integer'image(last_start) severity note;
                     report "TB SUMMARY: " & integer'image(n_pass) & " passed, "
                         & integer'image(n_fail) & " failed out of "
                         & integer'image(NUM_TESTS) & " tests" severity note;

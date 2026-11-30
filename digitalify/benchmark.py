@@ -16,9 +16,9 @@ The :class:`BenchmarkReport` shows as a table in a notebook, saves to JSON
 and compares with an earlier run (``report.compare(previous)``).
 
 The suite covers MLPs, CNNs, 1-D convolutions, depthwise-separable blocks,
-autoencoders, residual and inception-like networks, temporal convolutional
-networks, lookup-table and threshold activations, and low and mixed
-precision.
+autoencoders (dense and convolutional), residual and inception-like
+networks, temporal convolutional networks, a U-Net, lookup-table and
+threshold activations, and low and mixed precision.
 """
 
 from __future__ import annotations
@@ -178,6 +178,31 @@ SUITE: dict[str, BenchmarkCase] = {c.name: c for c in [
             _tcn_block(16, 2), _tcn_block(16, 4), _tcn_block(16, 8),
             dict(type="slice", start=-1), dict(type="flatten"), dict(type="linear", out=6, relu=False, bits=8)],
              weight_bits=4, act_bits=4, name="tcn_har", seed=21), fps=100_000),
+    BenchmarkCase(
+        "conv_ae", "Autoencoder", "convolutional autoencoder: 1x28x28, conv8 s2, conv16 s2, linear16 "
+        "bottleneck, linear back to 16x7x7, transposed convs (3x3 s2, then 2x2 s2) to 1x28x28",
+        _cnn((1, 28, 28), [
+            dict(type="conv", out=8, kernel=3, stride=2, pad=1), dict(type="conv", out=16, kernel=3, stride=2, pad=1),
+            dict(type="flatten"), dict(type="linear", out=16), dict(type="linear", out=16 * 7 * 7),
+            dict(type="unflatten", shape=(16, 7, 7)),
+            dict(type="convt", out=8, kernel=3, stride=2, pad=1, output_padding=1),
+            dict(type="convt", out=1, kernel=2, relu=False, bits=8)],
+             weight_bits=4, act_bits=4, name="conv_ae", seed=22), fps=20_000),
+    BenchmarkCase(
+        "unet_tiny", "U-Net", "segmentation: 1x32x32, two levels (conv8 / conv16 / conv32 bottleneck), "
+        "skip connections concatenated, upsampling by a 2x2 transposed conv and by nearest resize + "
+        "conv, 2 classes per pixel",
+        _cnn((1, 32, 32), [
+            dict(type="conv", out=8, kernel=3, pad=1),
+            dict(type="block", merge="concat", body=[
+                dict(type="maxpool"), dict(type="conv", out=16, kernel=3, pad=1),
+                dict(type="block", merge="concat", body=[
+                    dict(type="maxpool"), dict(type="conv", out=32, kernel=3, pad=1),
+                    dict(type="upsample"), dict(type="conv", out=16, kernel=1)]),
+                dict(type="conv", out=16, kernel=3, pad=1), dict(type="convt", out=8, kernel=2)]),
+            dict(type="conv", out=8, kernel=3, pad=1),
+            dict(type="conv", out=2, kernel=1, relu=False, bits=8)],
+             weight_bits=4, act_bits=4, name="unet_tiny", seed=23), fps=20_000),
 ]}
 
 

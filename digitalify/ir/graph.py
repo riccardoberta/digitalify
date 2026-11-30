@@ -210,6 +210,8 @@ class IRGraph:
                     extra += f" dilation {a['dilation']}"
             elif n.op_type == "crop":
                 extra = f"  from {a['begin']}"
+            elif n.op_type == "upsample":
+                extra = f"  {a['mode']} x{a['scale']}"
             elif n.op_type in ("pool", "global_pool"):
                 extra = f"  {a['mode']}"
             elif n.op_type == "pad":

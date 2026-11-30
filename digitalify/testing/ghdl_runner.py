@@ -54,6 +54,13 @@ class GHDLResult:
         Clock cycles from the end of reset to the last output beat.
     first_output : int | None
         Clock cycles from the end of reset to the first output beat.
+    last_start : int | None
+        Clock cycles from the end of reset to the first beat of the last
+        output tensor.
+    interval : float | None
+        Steady-state clocks per inference: the mean interval between the
+        first beats of successive output tensors (``backpressure=False``
+        and several vectors to measure full throughput).
     """
     passed:    bool
     n_passed:  int
@@ -63,6 +70,14 @@ class GHDLResult:
     work_dir:  Path
     cycles:    int | None = None
     first_output: int | None = None
+    last_start: int | None = None
+
+    @property
+    def interval(self) -> float | None:
+        n = self.n_passed + self.n_failed
+        if self.last_start is None or self.first_output is None or n < 2:
+            return None
+        return (self.last_start - self.first_output) / (n - 1)
 
     def summary(self) -> str:
         status = "PASSED" if self.passed else "FAILED"
@@ -289,7 +304,7 @@ def run_ghdl(
 
         full_log = "\n".join(log_lines)
         n_passed, n_failed = _parse_counts(full_log)
-        stats = re.search(r"TB STATS: cycles=(\d+) first_output=(-?\d+)", full_log)
+        stats = re.search(r"TB STATS: cycles=(\d+) first_output=(-?\d+)(?: last_start=(-?\d+))?", full_log)
         passed = (rc == 0) and (n_failed == 0) and (n_passed > 0)
 
         vcd_path = work_dir / "waveform.vcd"
@@ -306,6 +321,7 @@ def run_ghdl(
             work_dir=work_dir,
             cycles=int(stats.group(1)) if stats else None,
             first_output=int(stats.group(2)) if stats else None,
+            last_start=int(stats.group(3)) if stats and stats.group(3) else None,
         )
 
     finally:

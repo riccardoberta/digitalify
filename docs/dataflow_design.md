@@ -81,6 +81,8 @@ testable on its own.
 | `pool` | per-channel max or sum over a window beat, as a balanced tree | 1/clock |
 | `global_pool` | per-channel sum over all `H·W` beats → one beat | 1 input beat/clock |
 | `flatten` | collects `H·W` beats into one `(1, 1, H·W·C)` beat | 1 input beat/clock |
+| `unflatten` | emits one vector beat as `H·W` pixel beats (reordered by wiring) | 1 output beat/clock |
+| `upsample` | every pixel becomes an `SH × SW` block: copies (`nearest`), the pixel then zeros (`zeros`), or slices of the beat (`shuffle`); rows after the first of a block are replayed from a line buffer | 1 output beat/clock |
 | `lut` | elementwise table lookup | 1/clock |
 | `requant` | elementwise `clip(round(x·m / 2^n))` | 1/clock |
 | `add` | `acc = Σ_k m_k[c]·x_k[c]`, `[ReLU]`, requantisation | 1 beat/clock from every input |
@@ -98,6 +100,19 @@ testable on its own.
   columns of window registers, and the window beat takes every `DH`-th row and
   `DW`-th column of them.  A causal 1-D convolution (a TCN) is a dilated one
   with all its padding, `(K−1)·D` beats, at the start of the sequence.
+* **ConvTranspose** with kernel = stride and no padding (the U-Net "up-conv")
+  produces, from every input pixel, a block of `SH × SW` output pixels that
+  depends on that pixel only.  One `linear` stage on the input pixels computes
+  the whole block, `SH·SW·C_out` outputs in `(dy, dx, c)` order (bias, BatchNorm
+  and requantisation repeated per block position), and `upsample` (`shuffle`)
+  spreads it.  Any other kernel, stride, padding or `output_padding` becomes
+  `upsample` (`zeros`: zero insertion) `→ pad (K−1−P) → swg → linear` with the
+  flipped kernel; the convolution then multiplies the inserted zeros too.
+* **Resize / Upsample**, nearest neighbour by integer factors, becomes
+  `upsample` (`nearest`).  The coordinate transformation and rounding modes
+  are checked to repeat every pixel exactly `S` times.
+* **Reshape** of a vector into an image that image layers read (the decoder
+  of an autoencoder) becomes `unflatten`.
 * **Slice** of the spatial axes with step 1 becomes a `crop`: the "chomp"
   with which PyTorch TCNs drop the tail of a symmetrically padded convolution,
   or the last time step of a sequence before the classifier.
@@ -172,6 +187,7 @@ depends on.  It is composed from each stage's own dependency:
 * `pad`: the last real pixel before the position;
 * `crop`: the pixel it passes;
 * `global_pool`, `flatten`: the whole tensor;
+* `upsample`: the input pixel of the block; `unflatten`: the vector;
 * every other stage: the same beat.
 
 With `T_k(j) = N_k(j) + A_k / cpb`, where `A_k` is the latency of branch `k`
@@ -181,8 +197,14 @@ most
     depth_k = max_j #{i : T_k(i) < max_m T_m(j)} − j
 
 beats, counted over successive inferences.  With `A = 0` this is the smallest
-depth that cannot deadlock, the FIFO's `lag`.  The planner suggests the full
-formula plus 2.
+depth that cannot deadlock, the FIFO's `lag`.
+
+A branch also lags behind by the time its folded stages take, not only by
+their latency: in a U-Net the skip connection waits for a whole descent
+through folded convolutions and an upsampling.  `schedule` follows every
+stage beat by beat (a linear stage starts a beat once its input is there and
+the previous beat is done; every FIFO deep enough) and counts the beats each
+join FIFO holds.  The planner suggests the larger of the two counts plus 2.
 
 ### Smoothing FIFOs
 
@@ -214,8 +236,28 @@ model sizes it (the producer then holds 2 + depth beats ahead of the chain):
 first the smallest border depth that keeps the period with an unlimited
 smoothing FIFO, then the smallest smoothing depth with that border FIFO.
 
+An `upsample` emits the replayed rows of a block without taking input, so it
+has a border FIFO too, sized from the same schedule.
+
 Fully parallel stages get depth 0, and a FIFO of depth 0 is removed from the
 design.
+
+### Checking the depths: a model of the handshakes
+
+Each model above looks at one join or one window chain.  Their couplings can
+still stall a stage with no slack: a broadcast waits for its slowest reader,
+so a full skip FIFO stops the stage that also feeds the long branch, and an
+upsampling held up by a folded stage after it holds up the stage before it.
+`digitalify/ir/flowsim.py` replays the control of the generated VHDL clock by
+clock: the counters and pipeline registers of every core, the skid buffers,
+the broadcasts, joins and FIFOs, the input offered one beat per clock.  It
+reproduces the clocks per inference of GHDL without backpressure on the whole
+benchmark, in a fraction of a second per network.  The planner runs it on
+every plan: while the network is slower than its slowest stage, the FIFOs
+that were full, and the absent ones whose producer was held up, get deeper;
+then each goes back to its first depth if the network keeps its rate without
+the extra words.  If no depth helps, the plan gets a note with the simulated
+rate.
 
 ### FIFO hardware
 
@@ -397,12 +439,13 @@ network out of the fit in turn.  Families without their own calibration use the
 
 ```
 digitalify/
-├── ir/                       IntType, IRNode, IRGraph; dag.py: beat dependencies, FIFO depths
+├── ir/                       IntType, IRNode, IRGraph; dag.py: beat dependencies, FIFO depths;
+│                             flowsim.py: clock-by-clock model of the handshakes
 ├── frontend/qonnx_importer   lowering of the ONNX patterns above
 ├── operators/
 │   ├── base.py               ports, core / skid wrapping, fork, pipeline option
 │   ├── linear.py             fully parallel and folded matrix-vector unit
-│   ├── window.py             pad, crop, swg, pool, global_pool, flatten
+│   ├── window.py             pad, crop, swg, pool, global_pool, flatten, unflatten, upsample
 │   ├── merge.py              add, concat, fifo
 │   ├── activations.py        relu, lut, requant
 │   └── registry.py           op type → operator class
@@ -436,3 +479,7 @@ digitalify/
   there is no incremental mode that reuses the previous time steps when the
   sequence slides by one.  A classifier that reads only the last time step
   still computes every step of the layers before it.
+* A transposed convolution whose kernel differs from its stride multiplies the
+  zeros it inserts: `(S_H·S_W)` times more products than needed.  The
+  kernel = stride case (the usual U-Net up-convolution) has no such waste.
+* `Resize` only by nearest neighbour and integer factors (no bilinear).

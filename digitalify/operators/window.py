@@ -11,6 +11,9 @@ swg          sliding window generator: KH-1 line buffers + a KH x KW window
 pool         per-channel max / sum over a window beat.
 global_pool  per-channel sum over all H·W beats of a tensor → one beat.
 flatten      collects the H·W beats of a tensor into one beat (HWC order).
+unflatten    emits one vector beat as H·W pixel beats.
+upsample     every pixel becomes an SH x SW block of pixels (nearest
+             neighbour, zero insertion or depth to space).
 """
 
 from __future__ import annotations
@@ -416,5 +419,175 @@ class FlattenOperator(VHDLOperator):
             "            end if;\n"
             "        end if;\n"
             "    end process flat;\n\n"
+        )
+        return decl, body
+
+
+class UnflattenOperator(VHDLOperator):
+    """Handler for ``unflatten`` IRNodes: one vector beat → H·W pixel beats.
+
+    Output element ``(p, c)`` is input element ``ORDER(p · C + c)`` (the
+    vector reordered into pixel order by wiring); the pixels then leave a
+    shift register one per clock."""
+
+    def node_latency(self, node: IRNode) -> int:
+        return 1
+
+    def core(self, node: IRNode) -> tuple[list[str], str]:
+        n = node.out_pixels
+        b = node.input_dtype.bits
+        pix = node.out_features * b
+        order = [int(v) for v in node.attrs["order"]]
+        decl = [
+            f"    constant N     : natural := {n};    -- pixel beats per vector",
+            f"    constant B     : natural := {b};",
+            f"    constant PIX_W : natural := {pix};",
+            f"    type order_t is array(0 to {len(order) - 1}) of natural;",
+            "    constant ORDER : order_t := " + self.aggregate([str(v) for v in order]) + ";",
+            "    signal ord : std_logic_vector(N * PIX_W - 1 downto 0);",
+            "    signal buf : std_logic_vector((N - 1) * PIX_W - 1 downto 0);   -- pixels 1 .. N-1",
+            "    signal cnt : natural range 0 to N - 1 := 0;",
+        ]
+        shift = ("" if n == 2 else
+                 "                    buf((N - 2) * PIX_W - 1 downto 0) <= buf((N - 1) * PIX_W - 1 downto PIX_W);\n")
+        body = (
+            f"    wiring : for k in 0 to {len(order) - 1} generate\n"
+            "        ord((k + 1) * B - 1 downto k * B) <= in_data((ORDER(k) + 1) * B - 1 downto ORDER(k) * B);\n"
+            "    end generate wiring;\n\n"
+            "    in_ready <= ce when cnt = 0 else '0';\n\n"
+            "    unflat : process(clk)\n"
+            "    begin\n"
+            "        if rising_edge(clk) then\n"
+            "            if rst = '1' then\n"
+            "                core_valid <= '0';\n"
+            "                cnt <= 0;\n"
+            "            elsif ce = '1' then\n"
+            "                core_valid <= '0';\n"
+            "                if cnt = 0 then\n"
+            "                    if in_valid = '1' then\n"
+            "                        core_valid <= '1';\n"
+            "                        core_data  <= ord(PIX_W - 1 downto 0);\n"
+            "                        buf <= ord(N * PIX_W - 1 downto PIX_W);\n"
+            "                        cnt <= 1;\n"
+            "                    end if;\n"
+            "                else\n"
+            "                    core_valid <= '1';\n"
+            "                    core_data  <= buf(PIX_W - 1 downto 0);\n"
+            + shift +
+            "                    if cnt = N - 1 then cnt <= 0; else cnt <= cnt + 1; end if;\n"
+            "                end if;\n"
+            "            end if;\n"
+            "        end if;\n"
+            "    end process unflat;\n\n"
+        )
+        return decl, body
+
+
+class UpsampleOperator(VHDLOperator):
+    """Handler for ``upsample`` IRNodes: every input pixel becomes a block of
+    SH x SW output pixels, in raster order (SH output rows per input row).
+
+    mode ``nearest``  every pixel of the block is the input pixel;
+    mode ``zeros``    the first pixel of the block is the input pixel, the
+                      others are 0 (the zero insertion of a transposed
+                      convolution);
+    mode ``shuffle``  pixel (dy, dx) of the block is the slice
+                      ``dy · SW + dx`` of the input beat (depth to space).
+
+    The input is accepted at the first pixel of the block on the first
+    output row; the other rows of the block are replayed from a line buffer
+    (none for ``zeros``: they are 0)."""
+
+    def describe(self, node: IRNode) -> str:
+        sh, sw = node.attrs["scale"]
+        return f"{node.attrs['mode']} x{sh}x{sw}"
+
+    def core(self, node: IRNode) -> tuple[list[str], str]:
+        sh, sw = node.attrs["scale"]
+        mode = node.attrs["mode"]
+        _, w, _ = node.input_shape
+        xb = node.input_dtype.bits
+        in_w = node.in_features * xb
+        pix = node.out_features * xb
+        lb_lo = sw * pix if mode == "shuffle" else 0          # the line buffer keeps rows dy > 0
+        use_lb = sh > 1 and mode != "zeros"
+        use_hold = sw > 1 and mode != "zeros"
+        decl = [
+            f"    constant W     : natural := {w};",
+            f"    constant SH    : natural := {sh};",
+            f"    constant SW    : natural := {sw};",
+            f"    constant PIX_W : natural := {pix};",
+            "    signal x  : natural range 0 to W - 1 := 0;",
+            "    signal dx : natural range 0 to SW - 1 := 0;",
+            "    signal dy : natural range 0 to SH - 1 := 0;",
+            "    signal first : std_logic;",
+        ]
+        if use_lb:
+            decl += [f"    type line_t is array(0 to W - 1) of std_logic_vector({in_w - 1} downto {lb_lo});",
+                     "    signal lb : line_t;"]
+            if lb_lo:
+                decl.append(f"    constant ZERO_LO : std_logic_vector({lb_lo - 1} downto 0) := (others => '0');")
+        if use_hold:
+            decl.append(f"    signal hold : std_logic_vector({in_w - 1} downto 0);")
+
+        ind = " " * 20
+        if mode == "zeros":
+            stmts = [f"{ind}if first = '1' then core_data <= in_data; else core_data <= (others => '0'); end if;"]
+        else:
+            stmts = [f"{ind}if dx = 0 then"]
+            if use_lb:
+                stmts += [f"{ind}    if dy = 0 then",
+                          f"{ind}        v := in_data;",
+                          f"{ind}        lb(x) <= in_data({in_w - 1} downto {lb_lo});",
+                          f"{ind}    else",
+                          f"{ind}        v := lb(x){' & ZERO_LO' if lb_lo else ''};",
+                          f"{ind}    end if;"]
+            else:
+                stmts.append(f"{ind}    v := in_data;")
+            stmts += [f"{ind}else", f"{ind}    v := {'hold' if use_hold else 'in_data'};", f"{ind}end if;"]
+            if use_hold:
+                stmts.append(f"{ind}hold <= v;")
+            if mode == "nearest":
+                stmts.append(f"{ind}core_data <= v;")
+            else:
+                stmts += [f"{ind}for k in 0 to SH * SW - 1 loop",
+                          f"{ind}    if k = dy * SW + dx then",
+                          f"{ind}        core_data <= v((k + 1) * PIX_W - 1 downto k * PIX_W);",
+                          f"{ind}    end if;",
+                          f"{ind}end loop;"]
+        stmts += [
+            f"{ind}if dx = SW - 1 then",
+            f"{ind}    dx <= 0;",
+            f"{ind}    if x = W - 1 then",
+            f"{ind}        x <= 0;",
+            f"{ind}        if dy = SH - 1 then dy <= 0; else dy <= dy + 1; end if;",
+            f"{ind}    else",
+            f"{ind}        x <= x + 1;",
+            f"{ind}    end if;",
+            f"{ind}else",
+            f"{ind}    dx <= dx + 1;",
+            f"{ind}end if;",
+        ]
+        var = "" if mode == "zeros" else f"        variable v : std_logic_vector({in_w - 1} downto 0);\n"
+        body = (
+            "    first    <= '1' when dy = 0 and dx = 0 else '0';\n"
+            "    in_ready <= ce and first;\n\n"
+            "    up : process(clk)\n" + var +
+            "    begin\n"
+            "        if rising_edge(clk) then\n"
+            "            if rst = '1' then\n"
+            "                core_valid <= '0';\n"
+            "                x  <= 0;\n"
+            "                dx <= 0;\n"
+            "                dy <= 0;\n"
+            "            elsif ce = '1' then\n"
+            "                core_valid <= '0';\n"
+            "                if first = '0' or in_valid = '1' then\n"
+            "                    core_valid <= '1';\n"
+            + "\n".join(stmts) + "\n"
+            "                end if;\n"
+            "            end if;\n"
+            "        end if;\n"
+            "    end process up;\n\n"
         )
         return decl, body

@@ -19,6 +19,8 @@ from digitalify.operators.window import (
     PadOperator,
     PoolOperator,
     SWGOperator,
+    UnflattenOperator,
+    UpsampleOperator,
 )
 
 # op_type string → VHDLOperator subclass (not an instance)
@@ -33,6 +35,8 @@ OPERATOR_REGISTRY: dict[str, type] = {
     "pool": PoolOperator,
     "global_pool": GlobalPoolOperator,
     "flatten": FlattenOperator,
+    "unflatten": UnflattenOperator,
+    "upsample": UpsampleOperator,
     "add": AddOperator,
     "concat": ConcatOperator,
     "fifo": FIFOOperator,

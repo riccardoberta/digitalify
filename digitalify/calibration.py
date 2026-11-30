@@ -81,6 +81,9 @@ DEFAULT_RUNS: list[CalibrationRun] = [
         ("lut_cnn", 50e3), ("mlp_w8", 5e6), ("resnet_tiny", 5e3), ("res_mlp", 5e6))],
     # temporal convolutional network: dilated windows, crops, border FIFOs
     CalibrationRun("tcn_har", 5e5), CalibrationRun("tcn_har", 1e5), CalibrationRun("tcn_har", 2e4),
+    # autoencoder and U-Net: upsampling, unflatten, long skip connections
+    CalibrationRun("conv_ae", 3e5), CalibrationRun("conv_ae", 1e5), CalibrationRun("conv_ae", 2e4),
+    CalibrationRun("unet_tiny", 3e5), CalibrationRun("unet_tiny", 1e5), CalibrationRun("unet_tiny", 2e4),
 ]
 
 #: The runs with weight ROMs in block RAM.
@@ -88,6 +91,9 @@ BRAM_RUNS = [r for r in DEFAULT_RUNS if r.memory == "bram"]
 
 #: The runs of the temporal convolutional network.
 TCN_RUNS = [r for r in DEFAULT_RUNS if r.case == "tcn_har"]
+
+#: The runs of the convolutional autoencoder and the U-Net.
+UPSAMPLING_RUNS = [r for r in DEFAULT_RUNS if r.case in ("conv_ae", "unet_tiny")]
 
 
 def build_case(case: str):

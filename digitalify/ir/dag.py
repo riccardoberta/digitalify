@@ -8,8 +8,13 @@ with depths chosen by the plan:
   other without deadlock (:func:`fifo_depths`, below);
 * in front of every linear stage on an image, so that a folded stage keeps
   working through the gaps of a bursty input (:func:`smoothing_depths`);
-* in front of every pad, so that the stage before it keeps working while
-  the pad emits a border (same function).
+* in front of every pad and upsample, so that the stage before it keeps
+  working while the pad emits a border or the upsample replays a row
+  (same function, and :func:`scheduled_depths`).
+
+:func:`schedule` follows every stage beat by beat; the planner also checks
+the depths with a clock-by-clock model of the handshakes
+(:mod:`digitalify.ir.flowsim`).
 
 Joins
 
@@ -78,6 +83,14 @@ def stage_need(node: IRNode) -> np.ndarray:
         ho, wo, _ = node.output_shape
         oy, ox = np.meshgrid(np.arange(ho), np.arange(wo), indexing="ij")
         return ((oy + y0) * w + ox + x0).reshape(-1).astype(np.int64)
+    if op == "upsample":
+        sh, sw = node.attrs["scale"]
+        _, w, _ = node.input_shape
+        ho, wo, _ = node.output_shape
+        oy, ox = np.meshgrid(np.arange(ho), np.arange(wo), indexing="ij")
+        return ((oy // sh) * w + ox // sw).reshape(-1).astype(np.int64)
+    if op == "unflatten":
+        return np.zeros(node.out_pixels, dtype=np.int64)
     if node.in_pixels != node.out_pixels:
         raise ValueError(f"No beat dependency rule for '{node.name}' ({op}).")
     return np.arange(node.out_pixels, dtype=np.int64)
@@ -258,10 +271,14 @@ def _peak_period(by_name: dict, name: str, service: dict[str, float]) -> float:
     node = by_name[name]
     if node.op_type == "linear":
         return float(service.get(name, 1))
-    return max([_peak_period(by_name, s, service) for s in node.input_names] + [1.0])
+    p = max([_peak_period(by_name, s, service) for s in node.input_names] + [1.0])
+    if node.out_pixels > node.in_pixels:     # upsample, unflatten: several beats per input beat
+        p = max(1.0, p * node.in_pixels / node.out_pixels)
+    return p
 
 
-def smoothing_depths(ir: IRGraph, service: dict[str, float], period: float) -> dict[str, int]:
+def smoothing_depths(ir: IRGraph, service: dict[str, float], period: float,
+                     emit: dict | None = None) -> dict[str, int]:
     """Depth of every smoothing ``fifo`` (in front of a linear stage on an
     image): the beats that must wait so that the linear stage, folded to
     ``service[name]`` clocks per beat, keeps the network's *period* (clocks
@@ -280,7 +297,11 @@ def smoothing_depths(ir: IRGraph, service: dict[str, float], period: float) -> d
     itself the bottleneck stalls and never makes the time up.  The *border*
     FIFO in front of the pad lets it keep going: its depth (also returned)
     is the smallest that keeps the period, and the smoothing FIFO behind
-    the window then holds the windows that wait meanwhile."""
+    the window then holds the windows that wait meanwhile.
+
+    *emit* (from :func:`schedule`): when the producer's beats come later than
+    its network input allows (it waits for folded stages, joins or an
+    upsampling before it), the chain is fed at those times."""
     by_name = {n.name: n for n in ir.nodes}
     net = None
     out: dict[str, int] = {}
@@ -296,6 +317,10 @@ def smoothing_depths(ir: IRGraph, service: dict[str, float], period: float) -> d
             continue
         net = net if net is not None else network_need(ir)
         ready = np.maximum(net[producer], 0).astype(float)
+        if emit is not None and producer in emit:
+            frames = len(emit[producer]) // frame
+            last = emit[producer][(frames - 1) * frame:] - (frames - 1) * period
+            ready = np.maximum(ready, last)
         p = _peak_period(by_name, producer, service)
         if producer in by_name:          # nor faster than its average rate: what comes before
             p = max(p, period / frame)   # it has no slack to make up for a stall
@@ -332,6 +357,94 @@ def smoothing_depths(ir: IRGraph, service: dict[str, float], period: float) -> d
 _SMOOTH_CACHE: dict = {}
 
 
+#: Stages that take an input beat only when they emit the output beat that
+#: first needs it, and emit beats of their own in between (a padding border,
+#: the replayed rows of an upsampling, the pixels of a vector); joins, which
+#: take one beat from every input at once.
+_EMIT_TAKES = ("pad", "upsample", "unflatten") + JOIN_OPS
+
+
+def schedule(ir: IRGraph, service: dict[str, float], period: float, frames: int = 3):
+    """Beat-level schedule of the whole graph when no stage is ever held up
+    by the next one (every FIFO deep enough): ``(emit, take)``.
+
+    ``emit[name][b]`` is the clock at which stage *name* emits beat ``b``
+    (*frames* inferences one after another), ``take[(name, k)][b]`` the clock
+    at which it takes beat ``b`` of its input ``k``.  The network input
+    arrives one beat per clock from the start of every inference (every
+    *period* clocks); a linear stage starts a
+    beat once its input beat is there and the previous one is done
+    (``service[name]`` clocks per beat), every other stage emits at most one
+    beat per clock."""
+    n_in = ir.in_pixels
+    emit = {"__input__": np.concatenate([f * period + np.arange(n_in, dtype=float) for f in range(frames)])}
+    take: dict = {}
+    for node in ir.nodes:
+        local = stage_need(node)
+        n_src = node.in_pixels
+        need = np.concatenate([np.where(local >= 0, local + f * n_src, -1) for f in range(frames)])
+        srcs = [emit[s] for s in node.input_names]
+        e = np.empty(len(need))
+        prev = -np.inf
+        if node.op_type == "linear":
+            c = float(service.get(node.name, 1))
+            avail = srcs[0][need]
+            start = np.empty(len(need))
+            for j in range(len(need)):
+                prev = start[j] = max(avail[j], prev + c)
+            e = start + c
+            take[(node.name, 0)] = start
+        elif node.op_type in _EMIT_TAKES:
+            avail = np.max([s[np.maximum(need, 0)] for s in srcs], axis=0)
+            took = np.full(n_src * frames, np.inf)
+            last = -1
+            for j in range(len(need)):
+                t = prev + 1
+                if need[j] > last:                   # the first output beat that needs this input beat
+                    t = max(t, avail[j] + 1)
+                    took[last + 1:need[j] + 1] = t - 1
+                    last = need[j]
+                prev = e[j] = t
+            for k in range(len(srcs)):
+                take[(node.name, k)] = took
+        else:                                        # streaming: takes every beat as it comes
+            a = srcs[0]
+            took = np.empty(len(a))
+            for i in range(len(a)):
+                prev = took[i] = max(a[i], prev + 1)
+            take[(node.name, 0)] = took
+            prev = -np.inf
+            for j in range(len(need)):
+                prev = e[j] = max(prev + 1, took[need[j]] + 1 if need[j] >= 0 else -np.inf)
+        emit[node.name] = e
+    return emit, take
+
+
+def scheduled_depths(ir: IRGraph, service: dict[str, float], period: float,
+                     emit_take=None) -> dict[str, int]:
+    """Depth of the join FIFOs and of the border FIFOs in front of an
+    ``upsample`` from :func:`schedule`: the beats that have entered the FIFO
+    and that its consumer has not taken yet, at most.  Unlike
+    :func:`fifo_depths`, the branches lag behind by the time their folded
+    stages take, not only by their latency."""
+    emit, take = emit_take or schedule(ir, service, period)
+    by_name = {n.name: n for n in ir.nodes}
+    out: dict[str, int] = {}
+    for node in ir.nodes:
+        for k, src in enumerate(node.input_names):
+            f = by_name.get(src)
+            if f is None or f.op_type != "fifo":
+                continue
+            upsample = "border" in f.attrs and node.op_type == "upsample"
+            if not ("join" in f.attrs or upsample):
+                continue
+            t_in, t_out = emit[src], take[(node.name, k)]      # the FIFO itself: one clock later
+            held = np.searchsorted(t_in, t_out, side="left") - np.arange(len(t_out))
+            depth = int(max(0, held.max()))
+            out[src] = max(0, depth - SKID_BEATS) if upsample else depth
+    return out
+
+
 def insert_fifos(ir: IRGraph) -> None:
     """Insert ``fifo`` stages (in place):
 
@@ -340,8 +453,9 @@ def insert_fifos(ir: IRGraph) -> None:
     * in front of every linear stage on an image (attribute ``feeds``,
       ``lag`` 0): a smoothing buffer, used when the stage is folded and its
       input arrives in bursts (:func:`smoothing_depths`);
-    * in front of every pad (attribute ``border``, ``lag`` 0), so that the
-      producer keeps going while the pad emits a border (same function).
+    * in front of every pad and upsample (attribute ``border``, ``lag`` 0),
+      so that the producer keeps going while the pad emits a border or the
+      upsample replays a row (same function, :func:`scheduled_depths`).
 
     The depths are plan knobs; depth 0 removes the FIFO.  Join FIFOs are
     named ``fifo_<k>``, smoothing FIFOs ``smooth_<k>``, border FIFOs
@@ -363,7 +477,7 @@ def insert_fifos(ir: IRGraph) -> None:
         elif node.op_type == "linear" and node.in_pixels > 1:
             node.input_names = [fifo(node.input_names[0], node.input_shape, node.input_dtype,
                                      {"feeds": node.name})]
-        elif node.op_type == "pad":
+        elif node.op_type in ("pad", "upsample"):
             node.input_names = [fifo(node.input_names[0], node.input_shape, node.input_dtype,
                                      {"border": node.name})]
         nodes.append(node)
