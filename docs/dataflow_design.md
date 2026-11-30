@@ -76,7 +76,8 @@ testable on its own.
 | `linear` | `y = requant(relu(W·x + b))` per beat (matrix-vector unit) | 1 beat/clock when fully parallel; folded: 1 beat per `NF·SF` clocks |
 | `relu` | `max(0, x)` per element | 1/clock |
 | `pad` | inserts border pixels with a constant value | emits `Hp·Wp` beats per `H·W` input beats |
-| `swg` | sliding window generator: line buffers + window registers; emits a `KH·KW·C` window beat per output position (stride applied) | 1 input beat/clock |
+| `crop` | passes the pixels inside a rectangle, drops the others | 1 input beat/clock |
+| `swg` | sliding window generator: line buffers + window registers; emits a `KH·KW·C` window beat per output position (stride and dilation applied) | 1 input beat/clock |
 | `pool` | per-channel max or sum over a window beat, as a balanced tree | 1/clock |
 | `global_pool` | per-channel sum over all `H·W` beats → one beat | 1 input beat/clock |
 | `flatten` | collects `H·W` beats into one `(1, 1, H·W·C)` beat | 1 input beat/clock |
@@ -86,12 +87,20 @@ testable on its own.
 | `concat` | input beats side by side (channel axis) | 1 beat/clock from every input |
 | `fifo` | first-in first-out buffer | 1/clock |
 
-* **Conv** (any kernel, stride, padding, groups): `[pad] → swg → linear`.  The
-  window beat order is `(kh, kw, c)`, and the weights are reshaped to
-  `(C_out, KH·KW·C_in)` in that order.  Grouped and depthwise convolutions use a
-  block-diagonal weight matrix, whose zero weights are constant-folded away in
-  fully parallel stages.  A 1×1 convolution with stride 1 and no padding is a
-  bare `linear` on the pixel stream.
+* **Conv** (any kernel, stride, dilation, padding, groups): `[pad] → swg →
+  linear`.  The window beat order is `(kh, kw, c)`, and the weights are
+  reshaped to `(C_out, KH·KW·C_in)` in that order.  Grouped and depthwise
+  convolutions use a block-diagonal weight matrix, whose zero weights are
+  constant-folded away in fully parallel stages.  A 1×1 convolution with stride
+  1 and no padding is a bare `linear` on the pixel stream.
+* **Dilation** `(DH, DW)`: the window spans `EH = (KH−1)·DH + 1` rows and
+  `EW = (KW−1)·DW + 1` columns.  The `swg` keeps `EH−1` line buffers and `EW`
+  columns of window registers, and the window beat takes every `DH`-th row and
+  `DW`-th column of them.  A causal 1-D convolution (a TCN) is a dilated one
+  with all its padding, `(K−1)·D` beats, at the start of the sequence.
+* **Slice** of the spatial axes with step 1 becomes a `crop`: the "chomp"
+  with which PyTorch TCNs drop the tail of a symmetrically padded convolution,
+  or the last time step of a sequence before the classifier.
 * **MaxPool / AveragePool**: `[pad] → swg → pool`.  MaxPool pads with the
   smallest value of the input type.  AveragePool becomes a window sum whose
   scale is divided by `KH·KW`; padding is not supported, since
@@ -161,6 +170,7 @@ depends on.  It is composed from each stage's own dependency:
 
 * `swg`: the window's last pixel;
 * `pad`: the last real pixel before the position;
+* `crop`: the pixel it passes;
 * `global_pool`, `flatten`: the whole tensor;
 * every other stage: the same beat.
 
@@ -181,7 +191,8 @@ and on the rows a stride skips, then a burst of windows.  A folded `linear`
 behind it would idle in the gaps.  So each `linear` on an image has a `fifo` in
 front of it.  Its depth is found by following the chain beat by beat:
 
-* the dense stream of the chain (the padded image) advances one beat per clock;
+* the dense stream of the chain (the padded image, or the input of a crop)
+  advances one beat per clock;
 * real beats wait for the producer: its 2-beat skid buffer, the network
   input it needs, and its peak rate.  A linear producer runs at its own
   service time; any other stage (a join, a pool) no faster than the slowest
@@ -189,6 +200,19 @@ front of it.  Its depth is found by following the chain beat by beat:
   by a stage with no slack; the network input comes one beat per clock;
 * the depth is the smallest that keeps the planned clocks per inference;
   the planner suggests it plus 2.
+
+### Border FIFOs
+
+While a `pad` emits a run of border beats, the chain takes nothing from its
+producer, which stalls once its skid buffer is full.  When the producer is
+itself the bottleneck, the clocks it loses are never made up: a causal conv
+of dilation 8 emits 16 border beats at the start of every sequence and, behind
+a producer folded to the same rate, ran 3 % slower than planned.  Every `pad`
+therefore has a `fifo` in front of it that lets the producer keep going; the
+windows that wait meanwhile go to the smoothing FIFO.  The same beat-by-beat
+model sizes it (the producer then holds 2 + depth beats ahead of the chain):
+first the smallest border depth that keeps the period with an unlimited
+smoothing FIFO, then the smallest smoothing depth with that border FIFO.
 
 Fully parallel stages get depth 0, and a FIFO of depth 0 is removed from the
 design.
@@ -332,9 +356,9 @@ fitted on Vivado's per-stage utilisation (`report_utilization
 * A variable product goes to DSP blocks when the product of the operand widths
   exceeds 64.  Blocks are counted from the unsigned port widths (24 × 17 on
   DSP48E1).  Constant products never use DSPs.
-* A line buffer of at least 640 bits goes to block RAM.  Of the `KH - 1`
-  buffers, only the one read into the window register does; the others are
-  LUTRAM.
+* A line buffer of at least 640 bits goes to block RAM.  Of the `EH - 1`
+  buffers (`KH - 1` without dilation), only the one read into the window
+  register does; the others are LUTRAM.
 * A weight ROM in LUTs stays in LUTs.  A weight ROM in block RAM stores only
   its distinct varying bit columns (constant columns become logic, identical
   ones are shared), and its depth is not split: it takes the cheapest RAMB18
@@ -378,7 +402,7 @@ digitalify/
 ├── operators/
 │   ├── base.py               ports, core / skid wrapping, fork, pipeline option
 │   ├── linear.py             fully parallel and folded matrix-vector unit
-│   ├── window.py             pad, swg, pool, global_pool, flatten
+│   ├── window.py             pad, crop, swg, pool, global_pool, flatten
 │   ├── merge.py              add, concat, fifo
 │   ├── activations.py        relu, lut, requant
 │   └── registry.py           op type → operator class
@@ -408,3 +432,7 @@ digitalify/
 * Padding is a separate stage that emits `Hp·Wp` beats per `H·W` input pixels,
   so a padded convolution on a small image runs at `H·W / (Hp·Wp)` of the input
   rate.
+* A TCN processes the whole sequence of the model's input at every inference:
+  there is no incremental mode that reuses the previous time steps when the
+  sequence slides by one.  A classifier that reads only the last time step
+  still computes every step of the layers before it.

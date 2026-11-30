@@ -79,7 +79,8 @@ def rom_tiles(depth: int, width: int) -> float:
     the cheapest RAMB18 (0.5) or RAMB36 shape that does."""
     if width <= 0:
         return 0.0
-    whole = [math.ceil(width / w) * 0.5 for d, w in _RAMB18 if d >= depth] +             [math.ceil(width / w) * 1.0 for d, w in _RAMB36 if d >= depth]
+    whole = ([math.ceil(width / w) * 0.5 for d, w in _RAMB18 if d >= depth]
+             + [math.ceil(width / w) * 1.0 for d, w in _RAMB36 if d >= depth])
     return min(whole) if whole else bram_tiles(depth, width)
 
 
@@ -165,14 +166,19 @@ def stage_features(node, plan=None, device=None, rules: Rules | None = None) -> 
         f.update(_linear_features(node, handler, dev, rules))
     elif op == "swg":
         kh, kw = node.attrs["kernel"]
+        dh, dw = node.attrs.get("dilation", (1, 1))
         h, w, ch = node.input_shape
         pix = ch * xb
-        n_lb = kh - 1
+        n_lb = (kh - 1) * dh                     # rows the dilated window spans
         to_bram = n_lb >= 1 and w * pix >= rules.bram_min_bits
         f["brams"] = bram_tiles(w, pix) if to_bram else 0.0
         f["lb_lut"] = (n_lb - to_bram) * lutram(w, pix)
         f["lb_bits"] = float(n_lb * w * pix)
-        f["win_bits"] = float(kh * kw * pix)
+        f["win_bits"] = float(kh * kw * pix)                     # window registers read as taps
+        if dw > 1:                                               # the columns between taps: a delay
+            f["win_delay_bits"] = float(kh * (kw - 1) * (dw - 1) * pix)   # line (shift registers)
+    elif op == "crop":
+        f["crop_bits"] = float(node.in_features * xb)
     elif op == "pool":
         k = int(node.attrs["window"])
         ch = node.out_features

@@ -79,10 +79,15 @@ DEFAULT_RUNS: list[CalibrationRun] = [
         ("jet_mlp", 2e6), ("anomaly_ae", 1e6), ("anomaly_ae", 0.25e6), ("mnist_cnn", 20e3),
         ("cifar_cnn", 10e3), ("cifar_cnn", 2.5e3), ("mobilenet_tiny", 50e3), ("kws_1d", 100e3),
         ("lut_cnn", 50e3), ("mlp_w8", 5e6), ("resnet_tiny", 5e3), ("res_mlp", 5e6))],
+    # temporal convolutional network: dilated windows, crops, border FIFOs
+    CalibrationRun("tcn_har", 5e5), CalibrationRun("tcn_har", 1e5), CalibrationRun("tcn_har", 2e4),
 ]
 
 #: The runs with weight ROMs in block RAM.
 BRAM_RUNS = [r for r in DEFAULT_RUNS if r.memory == "bram"]
+
+#: The runs of the temporal convolutional network.
+TCN_RUNS = [r for r in DEFAULT_RUNS if r.case == "tcn_har"]
 
 
 def build_case(case: str):

@@ -238,8 +238,10 @@ class PlanEditor:
                 lag = int(node.attrs.get("lag", 0))
                 ws["depth"] = w.BoundedIntText(value=int(knobs["depth"]), min=0, max=1 << 20,
                                                description="depth", layout=w.Layout(width="160px"))
-                before = node.attrs.get("join") or node.attrs.get("feeds", "")
+                before = node.attrs.get("join") or node.attrs.get("feeds") or node.attrs.get("border", "")
                 hint = (f"minimum {lag} (below: deadlock); 0 = no FIFO" if "join" in node.attrs
+                        else "keeps the producer going during a padding border; 0 = no FIFO"
+                        if "border" in node.attrs
                         else "smooths bursts for a folded stage; 0 = no FIFO")
                 row = [label, w.HTML(f"FIFO before <code>{before}</code>", layout=w.Layout(width="260px")),
                        ws["depth"], w.HTML(f"<small>{hint}</small>")]

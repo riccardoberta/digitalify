@@ -16,8 +16,9 @@ The :class:`BenchmarkReport` shows as a table in a notebook, saves to JSON
 and compares with an earlier run (``report.compare(previous)``).
 
 The suite covers MLPs, CNNs, 1-D convolutions, depthwise-separable blocks,
-autoencoders, residual and inception-like networks, lookup-table and threshold
-activations, and low and mixed precision.
+autoencoders, residual and inception-like networks, temporal convolutional
+networks, lookup-table and threshold activations, and low and mixed
+precision.
 """
 
 from __future__ import annotations
@@ -64,6 +65,19 @@ def _cnn(shape, layers, **kw):
         from digitalify.testing import make_cnn
         return make_cnn(shape, layers, **kw)
     return build
+
+
+def _tcn_block(c, d, *, chomp=False, shortcut=None):
+    """Residual TCN block: two causal convs of kernel 3 and dilation *d*.
+    ``chomp``: the first conv as PyTorch TCNs write it (padding on both
+    sides, then a Slice drops the tail)."""
+    if chomp:
+        first = [dict(type="conv", out=c, kernel=3, dilation=d, pad=2 * d, relu=False, bits=None),
+                 dict(type="slice", end=-2 * d), dict(type="act", fn="Relu", bits=4, signed=False)]
+    else:
+        first = [dict(type="conv", out=c, kernel=3, dilation=d, causal=True)]
+    return dict(type="block", body=first + [dict(type="conv", out=c, kernel=3, dilation=d, causal=True,
+                                                    relu=False, bits=5)], shortcut=shortcut or [])
 
 
 def _mnist():
@@ -156,6 +170,14 @@ SUITE: dict[str, BenchmarkCase] = {c.name: c for c in [
                  shortcut=[dict(type="conv", out=16, kernel=1)], merge="concat"),
             dict(type="gap"), dict(type="flatten"), dict(type="linear", out=10, relu=False, bits=8)],
              weight_bits=4, act_bits=4, name="inception_tiny", seed=20), fps=20_000),
+    BenchmarkCase(
+        "tcn_har", "TCN", "activity recognition: 6 IMU channels x 128 steps, four residual blocks of "
+        "causal dilated convs (dilation 1, 2, 4, 8; the first chomped), last time step, linear6",
+        _cnn((6, 128), [
+            _tcn_block(16, 1, chomp=True, shortcut=[dict(type="conv", out=16, kernel=1, relu=False, bits=5)]),
+            _tcn_block(16, 2), _tcn_block(16, 4), _tcn_block(16, 8),
+            dict(type="slice", start=-1), dict(type="flatten"), dict(type="linear", out=6, relu=False, bits=8)],
+             weight_bits=4, act_bits=4, name="tcn_har", seed=21), fps=100_000),
 ]}
 
 

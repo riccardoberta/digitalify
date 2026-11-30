@@ -3,8 +3,10 @@ Spatial stages working on pixel streams (one beat = one pixel, raster order).
 
 pad          emits Hp x Wp pixels: the input pixels surrounded by a border of
              a constant value (border beats need no input).
+crop         passes the pixels inside a rectangle, drops the others.
 swg          sliding window generator: KH-1 line buffers + a KH x KW window
-             register; for every accepted pixel that completes a window at a
+             register (a dilated kernel: as many as the rows and columns it
+             spans); for every accepted pixel that completes a window at a
              stride position, emits the window as one beat in (kh, kw, c) order.
 pool         per-channel max / sum over a window beat.
 global_pool  per-channel sum over all H·W beats of a tensor → one beat.
@@ -84,54 +86,123 @@ class PadOperator(VHDLOperator):
         return decl, body
 
 
-class SWGOperator(VHDLOperator):
-    """Handler for ``swg`` IRNodes (sliding window generator, no padding)."""
+class CropOperator(VHDLOperator):
+    """Handler for ``crop`` IRNodes: passes the input pixels inside a
+    rectangle and drops the others."""
+
+    def node_latency(self, node: IRNode) -> int:
+        return 1
 
     def describe(self, node: IRNode) -> str:
-        kh, kw = node.attrs["kernel"]
-        return f"kernel {kh}x{kw}, stride {node.attrs['stride']}, {kh - 1} line buffer(s)"
+        h, w, _ = node.output_shape
+        return f"keeps {h}x{w} pixels from {tuple(node.attrs['begin'])}"
 
     def core(self, node: IRNode) -> tuple[list[str], str]:
-        kh, kw = node.attrs["kernel"]
+        y0, x0 = node.attrs["begin"]
+        h, w, _ = node.input_shape
+        ho, wo, _ = node.output_shape
+        decl = [
+            f"    constant H : natural := {h};",
+            f"    constant W : natural := {w};",
+            f"    constant ROW_IN : std_logic_vector(0 to H - 1) := {_bits(y0 <= y < y0 + ho for y in range(h))};",
+            f"    constant COL_IN : std_logic_vector(0 to W - 1) := {_bits(x0 <= x < x0 + wo for x in range(w))};",
+            "    signal y : natural range 0 to H - 1 := 0;",
+            "    signal x : natural range 0 to W - 1 := 0;",
+        ]
+        adv = _advance("y", "x", "H", "W", " " * 20)
+        body = (
+            "    in_ready <= ce;\n\n"
+            "    crop : process(clk)\n"
+            "    begin\n"
+            "        if rising_edge(clk) then\n"
+            "            if rst = '1' then\n"
+            "                core_valid <= '0';\n"
+            "                y <= 0;\n"
+            "                x <= 0;\n"
+            "            elsif ce = '1' then\n"
+            "                core_valid <= '0';\n"
+            "                if in_valid = '1' then\n"
+            "                    core_valid <= ROW_IN(y) and COL_IN(x);\n"
+            "                    core_data  <= in_data;\n"
+            + "\n".join(adv) + "\n"
+            "                end if;\n"
+            "            end if;\n"
+            "        end if;\n"
+            "    end process crop;\n\n"
+        )
+        return decl, body
+
+
+def swg_geometry(node: IRNode) -> tuple[int, int, int, int]:
+    """``(kh, kw, eh, ew)``: kernel and extent of the (dilated) window."""
+    kh, kw = node.attrs["kernel"]
+    dh, dw = node.attrs.get("dilation", (1, 1))
+    return kh, kw, (kh - 1) * dh + 1, (kw - 1) * dw + 1
+
+
+class SWGOperator(VHDLOperator):
+    """Handler for ``swg`` IRNodes (sliding window generator, no padding).
+
+    A dilated KH x KW kernel spans EH x EW pixels: EH - 1 line buffers and
+    EW columns of window registers, of which the window taps every
+    dilation-th row and column."""
+
+    def describe(self, node: IRNode) -> str:
+        kh, kw, eh, _ = swg_geometry(node)
+        dil = f", dilation {tuple(node.attrs['dilation'])}" if "dilation" in node.attrs else ""
+        return f"kernel {kh}x{kw}, stride {node.attrs['stride']}{dil}, {eh - 1} line buffer(s)"
+
+    def core(self, node: IRNode) -> tuple[list[str], str]:
+        kh, kw, eh, ew = swg_geometry(node)
+        dh, dw = node.attrs.get("dilation", (1, 1))
         sh, sw = node.attrs["stride"]
         h, w, ch = node.input_shape
         xb = node.input_dtype.bits
-        row_ok = [y >= kh - 1 and (y - kh + 1) % sh == 0 for y in range(h)]
-        col_ok = [x >= kw - 1 and (x - kw + 1) % sw == 0 for x in range(w)]
+        row_ok = [y >= eh - 1 and (y - eh + 1) % sh == 0 for y in range(h)]
+        col_ok = [x >= ew - 1 and (x - ew + 1) % sw == 0 for x in range(w)]
         decl = [
             f"    constant H     : natural := {h};",
             f"    constant W     : natural := {w};",
             f"    constant KH    : natural := {kh};",
             f"    constant KW    : natural := {kw};",
+            f"    constant EW    : natural := {ew};",
             f"    constant PIX_W : natural := {ch * xb};",
             f"    constant ROW_OK : std_logic_vector(0 to H - 1) := {_bits(row_ok)};",
             f"    constant COL_OK : std_logic_vector(0 to W - 1) := {_bits(col_ok)};",
             "    subtype pix_t is std_logic_vector(PIX_W - 1 downto 0);",
-            "    type win_t  is array(0 to KH * KW - 1) of pix_t;      -- index kh * KW + kw",
-            "    type col_t  is array(0 to KH - 1) of pix_t;           -- col(i): row r - i",
+            "    type win_t  is array(0 to KH * EW - 1) of pix_t;      -- index kh * EW + column",
+            f"    type col_t  is array(0 to {eh - 1}) of pix_t;           -- col(i): row r - i",
             "    type line_t is array(0 to W - 1) of pix_t;",
             "    signal win : win_t := (others => (others => '0'));",
             "    signal r   : natural range 0 to H - 1 := 0;",
             "    signal c   : natural range 0 to W - 1 := 0;",
         ]
-        decl += [f"    signal lb{i} : line_t;   -- row r - {i + 1}" for i in range(kh - 1)]
+        decl += [f"    signal lb{i} : line_t;   -- row r - {i + 1}" for i in range(eh - 1)]
+        if (dh, dw) != (1, 1):
+            taps = ", ".join(str(r_ * ew + c_ * dw) for r_ in range(kh) for c_ in range(kw))
+            decl += ["    type tap_t is array(0 to KH * KW - 1) of natural;",
+                     f"    constant TAP : tap_t := ({taps});" if kh * kw > 1 else
+                     f"    constant TAP : tap_t := (0 => {taps});"]
 
-        stmts = ["                    col(0) := in_data;"]
-        stmts += [f"                    col({i}) := lb{i - 1}(c);" for i in range(1, kh)]
-        stmts += ["                    lb0(c) <= in_data;"] if kh > 1 else []
-        stmts += [f"                    lb{i}(c) <= col({i});" for i in range(1, kh - 1)]
+        stmts =["                    col(0) := in_data;"]
+        stmts += [f"                    col({i}) := lb{i - 1}(c);" for i in range(1, eh)]
+        stmts += ["                    lb0(c) <= in_data;"] if eh > 1 else []
+        stmts += [f"                    lb{i}(c) <= col({i});" for i in range(1, eh - 1)]
         for r_ in range(kh):
-            for c_ in range(kw - 1):
-                stmts.append(f"                    win({r_ * kw + c_}) <= win({r_ * kw + c_ + 1});")
-            stmts.append(f"                    win({r_ * kw + kw - 1}) <= col({kh - 1 - r_});")
+            for c_ in range(ew - 1):
+                stmts.append(f"                    win({r_ * ew + c_}) <= win({r_ * ew + c_ + 1});")
+            stmts.append(f"                    win({r_ * ew + ew - 1}) <= col({(kh - 1 - r_) * dh});")
         stmts.append("                    core_valid <= ROW_OK(r) and COL_OK(c);")
         stmts += _advance("r", "c", "H", "W", " " * 20)
 
         body = (
             "    in_ready <= ce;\n\n"
-            "    pack : for k in 0 to KH * KW - 1 generate\n"
-            "        core_data((k + 1) * PIX_W - 1 downto k * PIX_W) <= win(k);\n"
-            "    end generate pack;\n\n"
+            + ("    -- window element k (kh * KW + kw) is register TAP(k)\n" if (dh, dw) != (1, 1) else "")
+            + "    pack : for k in 0 to KH * KW - 1 generate\n"
+            + ("        core_data((k + 1) * PIX_W - 1 downto k * PIX_W) <= win(TAP(k));\n"
+               if (dh, dw) != (1, 1) else
+               "        core_data((k + 1) * PIX_W - 1 downto k * PIX_W) <= win(k);\n")
+            + "    end generate pack;\n\n"
             "    swg : process(clk)\n"
             "        variable col : col_t;\n"
             "    begin\n"

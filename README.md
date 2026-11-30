@@ -2,7 +2,7 @@
 
 Digitalify turns a quantised neural network in **QONNX** format into synthesisable, **bit-exact**, streaming VHDL-2008.
 
-The model can come from Brevitas (`export_qonnx`), from QKeras (through `qonnx.converters`) or be built by hand. The output is plain VHDL with no vendor primitives, ready for Vivado, Quartus or any other synthesis flow. Digitalify supports MLPs, 1-D and 2-D convolutional networks, residual and inception-like networks, and does not depend on any training framework.
+The model can come from Brevitas (`export_qonnx`), from QKeras (through `qonnx.converters`) or be built by hand. The output is plain VHDL with no vendor primitives, ready for Vivado, Quartus or any other synthesis flow. Digitalify supports MLPs, 1-D and 2-D convolutional networks, residual and inception-like networks, temporal convolutional networks (TCN), and does not depend on any training framework.
 
 You give it a model, a device and an objective: a throughput, a resource budget, or both. Digitalify proposes the parallelism of every layer, estimates throughput, latency and resources, and lets you change any choice before generating the hardware. It is meant to be used from a Jupyter notebook.
 
@@ -96,7 +96,7 @@ The planner chooses them as follows:
 
 The estimates are:
 
-* **Throughput.** Clocks per inference in steady state, set by the slowest stage. GHDL simulations of the benchmark CNNs, at two or three throughputs each, reach it within 1 %.
+* **Throughput.** Clocks per inference in steady state, set by the slowest stage. GHDL simulations of the benchmark CNNs, at two or three throughputs each, reach it exactly; the TCN within 1 %.
 * **Latency.** Clocks without stalls along the slowest path.
 * **Resources.** LUT, FF, DSP and BRAM from the [resource model](#resource-model).
 
@@ -121,7 +121,8 @@ Without a plan, `convert` and `simulate` take the knobs directly: `folding={"lin
 |---|---|
 | `Quant` on the graph input (or an input with an integer QONNX DataType) | input stream type and scale |
 | `MatMul` / `Gemm` with `Quant(W)` weights | `linear` |
-| `Conv` 1-D / 2-D: any kernel, stride, zero padding, groups (depthwise) | `[pad] → swg → linear` |
+| `Conv` 1-D / 2-D: any kernel, stride, dilation, zero padding (asymmetric too, as in causal convolutions), groups (depthwise) | `[pad] → swg → linear` |
+| `Slice` of the time / spatial axes with step 1 (a TCN's "chomp", the last time step) | `crop` |
 | … each followed by `[Add / Sub / Mul / Div by constants, BatchNormalization]… [Relu] [Quant]` | fused into the `linear` stage |
 | `MaxPool` (with padding) / `AveragePool` (no padding) | `[pad] → swg → pool` |
 | `GlobalAveragePool` | `global_pool` |
@@ -139,7 +140,7 @@ Weights can have any bit width and per-tensor or per-channel scales. Each activa
 
 Anything else is rejected at import time, before any VHDL is written:
 
-* `UnsupportedOperatorError`: unknown op, `Add` with broadcasting, `Concat` off the channel axis, a branch that does not reach the output, dilation, bipolar 1-bit quantisation, ...
+* `UnsupportedOperatorError`: unknown op, `Add` with broadcasting, `Concat` off the channel axis, a branch that does not reach the output, `Slice` of the channel axis or with a step, bipolar 1-bit quantisation, ...
 * `QONNXImportError`: unquantised input or weights, non-zero zero-point, an `Add` of tensors with unrelated scales and no `Quant` after it.
 
 ## Integer arithmetic
@@ -249,6 +250,7 @@ In residual blocks, inception-like modules and residual MLPs, a stream is broadc
 * **Broadcast.** The top level drives every reader of a stream through a shared entity (`<name>_fork.vhd`). Each beat is offered to all branches, which may take it on different clocks.
 * **Branch FIFOs.** Every input of a join goes through a `fifo` stage. A branch with a 3×3 convolution needs two rows of input before its first output. Meanwhile the shortcut must hold what it has received, otherwise the broadcast stalls and the network deadlocks. From the data dependencies of every stage, the planner computes the smallest depth that cannot deadlock (the FIFO's `lag`). It suggests that depth plus the latency difference of the branches, so the join does not slow the network down. A depth below the `lag` gets a note.
 * **Smoothing FIFOs.** A sliding window emits nothing on the padding border, on the first `KH-1` rows and on the rows a stride skips, then a burst of windows. Every `linear` stage on an image has a `fifo` in front of it that absorbs these bursts, so a folded convolution keeps its planned rate. The planner sizes it by following the window chain beat by beat. A fully parallel stage gets depth 0, which removes the FIFO.
+* **Border FIFOs.** While a `pad` emits its border (16 beats at the start of every sequence for a causal convolution of kernel 3 and dilation 8), it takes nothing from the stage before it. When that stage is the bottleneck, the clocks it stalls are lost for good. A `fifo` in front of every `pad` lets it keep going; the planner sizes it with the same beat-by-beat model, and most get depth 0.
 
 A FIFO deeper than 64 words with at least 9216 bits goes to block RAM, smaller ones to LUTRAM; the generated VHDL sets `ram_style` accordingly.
 
@@ -261,12 +263,12 @@ A FIFO deeper than 64 words with at least 9216 bits goes to block RAM, smaller o
 * a weight ROM in block RAM stores only its distinct varying bit columns: constant columns become logic and identical columns are shared, which matters for shallow ROMs and depthwise layers. Its depth is not split: it takes the cheapest RAMB18 or RAMB36 shape that holds it whole;
 * a weight ROM in LUTs stays in LUTs.
 
-The 7-series model is fitted on 52 syntheses on an Artix-7 XC7A200T (538 stages): fully parallel and folded plans at two or three throughputs per network, plans without pipeline registers, branching networks, and weight ROMs in block RAM. Each network is predicted by a model fitted without it:
+The 7-series model is fitted on 55 syntheses on an Artix-7 XC7A200T (653 stages): fully parallel and folded plans at two or three throughputs per network, plans without pipeline registers, branching networks, weight ROMs in block RAM, and a TCN with dilated windows. Each network is predicted by a model fitted without it:
 
 | Resource | Median error | Worst |
 |---|---:|---:|
 | LUT | 6 % | 43 % (fully parallel MLPs) |
-| FF | 3 % | 25 % |
+| FF | 4 % | 24 % |
 | DSP | exact | exact |
 | BRAM | exact | exact |
 
@@ -298,7 +300,8 @@ calibrate("benchmarks/calibration/xc7a200t.json")      # writes digitalify/cost_
 * `lut_cnn`: a CNN with lookup-table activations and BatchNorm;
 * `resnet_tiny`: a small ResNet with identity and downsampling blocks;
 * `res_mlp`: a residual MLP;
-* `inception_tiny`: an inception-like CNN.
+* `inception_tiny`: an inception-like CNN;
+* `tcn_har`: a TCN for activity recognition, residual blocks of causal convolutions with dilation 1, 2, 4 and 8.
 
 `run_benchmark` plans every case for a device and the case's throughput target. It verifies each plan against QONNX, simulates it in GHDL and, optionally, synthesises it with Vivado through [`vivado_api`](vivado_api/README.md). The report shows measured and estimated resources side by side. It can be saved as JSON in `benchmarks/results/` and compared with an earlier run.
 
@@ -320,7 +323,7 @@ report                                                              # table in a
 pytest tests          # GHDL tests are skipped if GHDL is not found
 ```
 
-The suite covers the rounding arithmetic, the importer's error handling, the planner, the resource model and the FIFO sizing. A matrix of MLPs, CNNs and branching networks runs through both `verify` (reference vs QONNX) and `simulate` (VHDL vs reference), with pipelining and folding. The MLPs vary in precision, widths, signedness, bias, scales and rounding modes. The CNNs cover padding, stride, pooling, BatchNorm, depthwise and 1-D convolutions, lookup-table activations and flatten.
+The suite covers the rounding arithmetic, the importer's error handling, the planner, the resource model and the FIFO sizing. A matrix of MLPs, CNNs and branching networks runs through both `verify` (reference vs QONNX) and `simulate` (VHDL vs reference), with pipelining and folding. The MLPs vary in precision, widths, signedness, bias, scales and rounding modes. The CNNs cover padding, stride, dilation, pooling, BatchNorm, depthwise, 1-D and causal convolutions, slices, lookup-table activations and flatten.
 
 The generated testbench streams several test tensors back to back while throttling `in_valid` and `out_ready` pseudo-randomly. It compares every output beat in order, checks that a stalled output holds its valid and data, and fails on a timeout. It reports the cycle count (`GHDLResult.cycles`, `first_output`); with `simulate(..., backpressure=False)` that count measures full throughput.
 

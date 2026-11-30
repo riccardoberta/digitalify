@@ -13,6 +13,7 @@ from digitalify.operators.activations import LUTOperator, ReLUOperator, RequantO
 from digitalify.operators.linear import LinearOperator
 from digitalify.operators.merge import AddOperator, ConcatOperator, FIFOOperator
 from digitalify.operators.window import (
+    CropOperator,
     FlattenOperator,
     GlobalPoolOperator,
     PadOperator,
@@ -27,6 +28,7 @@ OPERATOR_REGISTRY: dict[str, type] = {
     "lut": LUTOperator,
     "requant": RequantOperator,
     "pad": PadOperator,
+    "crop": CropOperator,
     "swg": SWGOperator,
     "pool": PoolOperator,
     "global_pool": GlobalPoolOperator,

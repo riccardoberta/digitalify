@@ -1,12 +1,17 @@
-"""Synthesise some calibration runs (here the block-RAM ones) and merge them
-into benchmarks/calibration/xc7a200t.json, replacing samples of the same run;
-the other samples are kept as they are."""
+"""Synthesise some calibration runs and merge them into
+benchmarks/calibration/xc7a200t.json, replacing samples of the same run; the
+other samples are kept as they are.
 
-from digitalify.calibration import BRAM_RUNS, _save, collect, load
+    python benchmarks/calibration/collect_runs.py tcn      # TCN_RUNS (bram: BRAM_RUNS)
+"""
+
+import sys
+
+from digitalify.calibration import BRAM_RUNS, TCN_RUNS, _save, collect, load
 from digitalify.device import get_device
 from digitalify.synthesis import VivadoService
 
-RUNS = BRAM_RUNS
+RUNS = {"bram": BRAM_RUNS, "tcn": TCN_RUNS}[sys.argv[1] if len(sys.argv) > 1 else "tcn"]
 MAIN = "benchmarks/calibration/xc7a200t.json"
 NEW = "benchmarks/calibration/xc7a200t_new.json"      # temporary, merged below
 

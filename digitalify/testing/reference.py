@@ -58,14 +58,22 @@ def _pad(x: np.ndarray, node: IRNode) -> np.ndarray:
     return np.pad(x, ((0, 0), (t, b), (l, r), (0, 0)), constant_values=node.attrs["value"])
 
 
+def _crop(x: np.ndarray, node: IRNode) -> np.ndarray:
+    y0, x0 = node.attrs["begin"]
+    ho, wo, _ = node.output_shape
+    return x[:, y0:y0 + ho, x0:x0 + wo, :]
+
+
 def _swg(x: np.ndarray, node: IRNode) -> np.ndarray:
     kh, kw = node.attrs["kernel"]
     sh, sw = node.attrs["stride"]
+    dh, dw = node.attrs.get("dilation", (1, 1))
     ho, wo, _ = node.output_shape
     out = np.empty((x.shape[0], ho, wo, kh * kw * x.shape[3]), dtype=np.int64)
     for oy in range(ho):
         for ox in range(wo):
-            win = x[:, oy * sh: oy * sh + kh, ox * sw: ox * sw + kw, :]   # (n, kh, kw, C)
+            win = x[:, oy * sh: oy * sh + (kh - 1) * dh + 1: dh,
+                    ox * sw: ox * sw + (kw - 1) * dw + 1: dw, :]           # (n, kh, kw, C)
             out[:, oy, ox, :] = win.reshape(x.shape[0], -1)
     return out
 
@@ -112,6 +120,7 @@ _STAGES = {
     "relu": lambda x, node: np.maximum(x, 0),
     "pad": _pad,
     "swg": _swg,
+    "crop": _crop,
     "pool": _pool,
     "global_pool": lambda x, node: x.sum(axis=(1, 2), keepdims=True),
     "flatten": lambda x, node: x.reshape(x.shape[0], 1, 1, -1),

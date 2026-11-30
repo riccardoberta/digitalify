@@ -189,9 +189,13 @@ def make_cnn(
 
     Each entry of *layers* is a dict with a ``type`` key:
 
-    * ``conv``: ``out``, ``kernel`` (3), ``stride`` (1), ``pad`` (0), ``groups``
-      (1), ``bias`` (True), ``bn`` (False: BatchNormalization after the conv),
+    * ``conv``: ``out``, ``kernel`` (3), ``stride`` (1), ``pad`` (0, or
+      ``(begin, end)``), ``dilation`` (1), ``causal`` (False: pad
+      ``(kernel - 1) · dilation`` at the beginning only), ``groups`` (1),
+      ``bias`` (True), ``bn`` (False: BatchNormalization after the conv),
       ``relu`` (True), ``bits`` (output Quant bits; ``None`` = no Quant).
+    * ``slice``: ``start`` (0), ``end``: Slice of the last axis (e.g. the
+      "chomp" of a TCN, ``end=-n``, or its last time step, ``start=-1``).
     * ``linear``: ``out``, ``bias``, ``relu``, ``bits`` - on a flat tensor.
     * ``maxpool`` / ``avgpool``: ``kernel`` (2), ``stride`` (= kernel), ``pad`` (0).
     * ``gap``: GlobalAveragePool.
@@ -240,6 +244,10 @@ def make_cnn(
             c_in, nd = shape[0], len(shape) - 1
             c_out, groups = spec["out"], spec.get("groups", 1)
             k, st, pd = spec.get("kernel", 3), spec.get("stride", 1), spec.get("pad", 0)
+            dil = spec.get("dilation", 1)
+            if spec.get("causal"):
+                pd = ((k - 1) * dil, 0)
+            pb, pe = pd if isinstance(pd, (tuple, list)) else (pd, pd)
             s_w = pow2(3, 6)
             w = rng.integers(-(2 ** (weight_bits - 1)) + 1, 2 ** (weight_bits - 1),
                              size=(c_out, c_in // groups, *([k] * nd))) * s_w
@@ -250,8 +258,8 @@ def make_cnn(
             y = uid("conv")
             nodes.append(helper.make_node(
                 "Conv", ins, [y], name=f"Conv_{y}", kernel_shape=[k] * nd, strides=[st] * nd,
-                pads=[pd] * (2 * nd), group=groups))
-            shape = [c_out] + [(d + 2 * pd - k) // st + 1 for d in shape[1:]]
+                pads=[pb] * nd + [pe] * nd, group=groups, dilations=[dil] * nd))
+            shape = [c_out] + [(d + pb + pe - (k - 1) * dil - 1) // st + 1 for d in shape[1:]]
             x = y
             if spec.get("bn"):
                 bn = [const(uid("bn"), v) for v in (
@@ -288,6 +296,17 @@ def make_cnn(
                 kernel_shape=[k] * nd, strides=[st] * nd, pads=[pd] * (2 * nd)))
             shape = [shape[0]] + [(d + 2 * pd - k) // st + 1 for d in shape[1:]]
             return y, shape
+        elif kind == "slice":
+            n = shape[-1]
+            start, end = spec.get("start", 0), spec.get("end", n)
+            y = uid("slice")
+            idx = []
+            for tag, v in (("st", start), ("en", end), ("ax", len(shape))):
+                idx.append(uid(tag))
+                inits.append(numpy_helper.from_array(np.array([v], dtype=np.int64), idx[-1]))
+            nodes.append(helper.make_node("Slice", [x, *idx], [y], name=f"Slice_{y}"))
+            lo, hi = slice(start, end).indices(n)[:2]
+            return y, shape[:-1] + [hi - lo]
         elif kind == "gap":
             y = uid("gap")
             nodes.append(helper.make_node("GlobalAveragePool", [x], [y], name=f"GAP_{y}"))

@@ -206,6 +206,10 @@ class IRGraph:
                             if rq else " (no requant)"))
             elif n.op_type == "swg":
                 extra = f"  kernel {a['kernel']} stride {a['stride']}"
+                if "dilation" in a:
+                    extra += f" dilation {a['dilation']}"
+            elif n.op_type == "crop":
+                extra = f"  from {a['begin']}"
             elif n.op_type in ("pool", "global_pool"):
                 extra = f"  {a['mode']}"
             elif n.op_type == "pad":

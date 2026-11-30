@@ -8,7 +8,6 @@ activations, standalone requantisation and folded linear stages.
 
 import numpy as np
 import pytest
-from onnx import helper
 
 import digitalify
 from digitalify import UnsupportedOperatorError
@@ -68,7 +67,8 @@ def test_vhdl_matches_reference(variant, ghdl):
 def test_lowering_of_conv_pool_linear():
     ir = digitalify.from_qonnx(_model("conv_pool_linear"))
     assert [n.op_type for n in ir.nodes] == [
-        "pad", "swg", "fifo", "linear", "swg", "pool", "swg", "linear", "linear"]
+        "fifo", "pad", "swg", "fifo", "linear", "swg", "pool", "swg", "linear", "linear"]
+    assert [n.name for n in ir.nodes if n.op_type == "fifo"] == ["border_0", "smooth_0"]
     assert ir.input_stream == (8, 8, 3) and ir.output_stream == (1, 1, 5)
     conv = ir.get_node("linear_0")
     assert conv.input_shape == (8, 8, 27) and conv.output_shape == (8, 8, 4)
@@ -163,19 +163,6 @@ def test_full_throughput_one_beat_per_clock(ghdl):
 
 
 # ---- unsupported patterns ---------------------------------------------------------
-
-def _conv_attr_model(**attrs):
-    model = _model("stride_no_pad_raw_out")
-    conv = next(n for n in model.graph.node if n.op_type == "Conv")
-    for k, v in attrs.items():
-        conv.attribute.append(helper.make_attribute(k, v))
-    return model
-
-
-def test_dilation_is_rejected():
-    with pytest.raises(UnsupportedOperatorError, match="Dilation"):
-        digitalify.from_qonnx(_conv_attr_model(dilations=[2, 2]))
-
 
 def test_avgpool_with_padding_is_rejected():
     model = make_cnn((2, 6, 6), [dict(type="conv", out=2, kernel=1),

@@ -21,6 +21,7 @@ stage stops where a tensor feeds several nodes (a branch):
     AveragePool    →         swg → pool(sum)        (scale / window)
     GlobalAveragePool → global_pool                 (scale / H·W)
     Pad (constant 0)  → pad
+    Slice of the spatial axes, step 1 → crop
     Flatten / Reshape of an image → flatten (+ weight column permutation)
     Relu                                            → relu
     [Relu] Quant                                    → requant
@@ -30,10 +31,14 @@ stage stops where a tensor feeds several nodes (a branch):
                                                       common unit, requantised)
     Concat of tensors along the channel axis        → concat
 
+Convolutions and pools may be dilated: the ``swg`` window then spans
+``(K - 1) · D + 1`` pixels per axis.
+
 A tensor read by several nodes is broadcast to them; every input of an
 ``add`` / ``concat`` goes through a ``fifo`` stage (inserted at the end,
 depth chosen by the plan, see ``digitalify.ir.dag``) so that the branches
-can wait for each other.
+can wait for each other.  So do the input of every linear stage on an image
+and of every pad (smoothing and border FIFOs).
 
 Tensors are streams: an image ``(C, H, W)`` (or a sequence ``(C, L)``) is
 streamed pixel by pixel as ``(H, W, C)``; anything else is one vector beat.
@@ -54,7 +59,8 @@ Limitations (``UnsupportedOperatorError`` / ``QONNXImportError``): single
 input / output, every branch must reach the output, Add / Concat of tensors
 of the same shape (no broadcasting; Concat on channels only), zero-points
 0, per-tensor activation scales where activations are mixed (MatMul, Conv),
-no dilation, 1-bit bipolar quantisation not mapped.
+Slice on the spatial axes with step 1 only, 1-bit bipolar quantisation not
+mapped.
 """
 
 from __future__ import annotations
@@ -400,18 +406,20 @@ class _Builder:
         nd = len(x.onnx_shape) - 1
         if len(kernel) != nd:
             raise UnsupportedOperatorError(node.op_type, node.name, f"Kernel {kernel} for {nd}-D data.")
-        dil = _attr(node, "dilations", None)
-        if dil is not None and any(int(d) != 1 for d in dil):
-            raise UnsupportedOperatorError(node.op_type, node.name, "Dilation is not supported.")
+        dil = _ints(node, "dilations", [1] * nd)
+        if any(d < 1 for d in dil):
+            raise UnsupportedOperatorError(node.op_type, node.name, f"Dilations {dil}.")
         if str(_attr(node, "auto_pad", "NOTSET")) not in ("NOTSET", ""):
             raise UnsupportedOperatorError(node.op_type, node.name, "auto_pad is not supported; use pads.")
         if nd == 1:
-            kernel, strides = [1, kernel[0]], [1, strides[0]]
+            kernel, strides, dil = [1, kernel[0]], [1, strides[0]], [1, dil[0]]
             pads = [0, pads[0], 0, pads[1]]               # (top, left, bottom, right)
         else:
             pads = [pads[0], pads[1], pads[2], pads[3]]   # ONNX: begin_h, begin_w, end_h, end_w
         kh, kw = kernel
         sh, sw = strides
+        dh, dw = (d if k > 1 else 1 for d, k in zip(dil, kernel))
+        eh, ew = (kh - 1) * dh + 1, (kw - 1) * dw + 1     # extent of the dilated kernel
         t, l, b, r = pads
         h, w, c = x.stream
 
@@ -422,12 +430,15 @@ class _Builder:
             x = replace(x, stream=(hp, wp, c), src=src,
                         lo=min(x.lo, pad_value), hi=max(x.hi, pad_value))
             h, w = hp, wp
-        if kh > h or kw > w:
-            raise QONNXImportError(f"Node '{node.name}': kernel {kernel} larger than the input {(h, w)}.")
-        ho, wo = (h - kh) // sh + 1, (w - kw) // sw + 1
+        if eh > h or ew > w:
+            raise QONNXImportError(f"Node '{node.name}': kernel {kernel} (dilation {dil}) larger than "
+                                   f"the input {(h, w)}.")
+        ho, wo = (h - eh) // sh + 1, (w - ew) // sw + 1
         if (kh, kw, sh, sw) != (1, 1, 1, 1):
-            src = self.add("swg", x, (ho, wo, kh * kw * c), x.dtype,
-                           {"kernel": (kh, kw), "stride": (sh, sw)}, onnx_node)
+            attrs = {"kernel": (kh, kw), "stride": (sh, sw)}
+            if (dh, dw) != (1, 1):
+                attrs["dilation"] = (dh, dw)
+            src = self.add("swg", x, (ho, wo, kh * kw * c), x.dtype, attrs, onnx_node)
             x = replace(x, stream=(ho, wo, kh * kw * c), src=src,
                         scale=np.tile(x.scale, kh * kw))
         return x, (ho, wo), (kh, kw)
@@ -807,6 +818,47 @@ class _Builder:
         src = self.add("pad", x, out, x.dtype, {"pads": (t, l, b, r), "value": 0}, node.name)
         return replace(x, name=node.output[0], onnx_shape=self.shape_of(node.output[0]), stream=out,
                        src=src, lo=min(x.lo, 0), hi=max(x.hi, 0))
+
+    def slice(self, node, x: _Tensor) -> _Tensor:
+        """Slice of the spatial axes (step 1) → ``crop``: e.g. the "chomp"
+        that makes a symmetrically padded convolution causal, or the last
+        time step of a sequence."""
+        if not x.spatial:
+            raise UnsupportedOperatorError("Slice", node.name, "Only slicing an image / sequence is supported.")
+        rank = len(x.onnx_shape) + 1
+        vals = []
+        for i in range(1, 5):
+            t = node.input[i] if len(node.input) > i and node.input[i] else None
+            v = self.mw.get_initializer(t) if t else None
+            if t and v is None:
+                raise UnsupportedOperatorError("Slice", node.name, "starts / ends / axes / steps must be constant.")
+            vals.append(None if v is None else [int(a) for a in np.asarray(v).reshape(-1)])
+        starts, ends, axes, steps = vals
+        axes = axes if axes is not None else list(range(len(starts)))
+        steps = steps if steps is not None else [1] * len(starts)
+        dims = (1,) + tuple(x.onnx_shape)
+        nd = rank - 2
+        h, w, c = x.stream
+        begin, size = [0, 0], [h, w]                     # (row, column) kept
+        for s, e, a, st in zip(starts, ends, axes, steps):
+            a = a + rank if a < 0 else a
+            if st != 1:
+                raise UnsupportedOperatorError("Slice", node.name, "Only step 1 is supported.")
+            lo, hi = slice(s, e).indices(dims[a])[:2]
+            if a < 2:
+                if (lo, hi) != (0, dims[a]):
+                    raise UnsupportedOperatorError("Slice", node.name,
+                                                   "Only the spatial axes can be sliced (not batch or channels).")
+                continue
+            k = (a - 2) + (2 - nd)                       # 1-D: the only axis is the column
+            if hi <= lo:
+                raise QONNXImportError(f"Slice '{node.name}' is empty.")
+            begin[k], size[k] = lo, hi - lo
+        out = (size[0], size[1], c)
+        if out == tuple(x.stream):
+            return replace(x, name=node.output[0], onnx_shape=self.shape_of(node.output[0]))
+        src = self.add("crop", x, out, x.dtype, {"begin": tuple(begin)}, node.name)
+        return replace(x, name=node.output[0], onnx_shape=self.shape_of(node.output[0]), stream=out, src=src)
 
     # ---- shape ops --------------------------------------------------------------
 
@@ -1248,6 +1300,8 @@ def from_qonnx(
             y = b.global_pool(node, xs[0])
         elif op == "Pad":
             y = b.pad(node, xs[0])
+        elif op == "Slice":
+            y = b.slice(node, xs[0])
         elif op == "Concat":
             y = replace(xs[0], name=node.output[0], onnx_shape=b.shape_of(node.output[0]))
         elif op in _ELEMENTWISE_OPS:
