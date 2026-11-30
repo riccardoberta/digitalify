@@ -182,9 +182,13 @@ behind it would idle in the gaps.  So each `linear` on an image has a `fifo` in
 front of it.  Its depth is found by following the chain beat by beat:
 
 * the dense stream of the chain (the padded image) advances one beat per clock;
-* real beats wait for the producer: its own rate, its 2-beat skid buffer, and
-  the network input it needs;
-* the depth is the smallest that keeps the planned clocks per inference.
+* real beats wait for the producer: its 2-beat skid buffer, the network
+  input it needs, and its peak rate.  A linear producer runs at its own
+  service time; any other stage (a join, a pool) no faster than the slowest
+  linear stage it waits for, since a stall it passes back cannot be made up
+  by a stage with no slack; the network input comes one beat per clock;
+* the depth is the smallest that keeps the planned clocks per inference;
+  the planner suggests it plus 2.
 
 Fully parallel stages get depth 0, and a FIFO of depth 0 is removed from the
 design.
@@ -210,7 +214,15 @@ weights as constants, one beat per clock.  Otherwise the unit is folded:
 * The input vector is latched and rotated by `SIMD` elements per clock.  The
   next beat is latched while the last work item of the current one issues, so
   there is no bubble between beats.
-* The weights live in a constant ROM indexed by the fold counters.
+* The weights live in a ROM indexed by the fold counters, one word of
+  `PE·SIMD` weights per work item.  It is a constant array in LUTs, or, with
+  the `memory` knob set to `bram`, an initialised array signal with
+  `rom_style = "block"` that Vivado maps to block RAM.  Block RAM is read
+  through two registers (the synchronous read, then the output register
+  that synthesis packs into the block), while tags and the input slice
+  follow in fabric registers.  With the `products` register, a fabric
+  register follows the block RAM, so its slow clock-to-out does not reach
+  the multipliers.
 * `PE` accumulators sum over `SF` clocks.  A finalisation register then adds
   the bias, applies ReLU and requantises `PE` neurons per clock into the output
   vector.  The output beat goes out after the last neuron group.
@@ -263,7 +275,7 @@ Details of the datapath:
 `digitalify.plan` (`digitalify/planner.py`) turns an objective into per-stage
 knobs:
 
-* `linear`: `fold`, `pipeline`, `thresholds`;
+* `linear`: `fold`, `pipeline`, `thresholds`, `memory`;
 * `pool`: `pipeline`;
 * `fifo`: `depth`.
 
@@ -283,6 +295,10 @@ rate.
   lowered when it does not fit.
 * **FIFOs.**  FIFO depths are re-derived for every candidate plan, since they
   depend on the folds.
+* **Weight memory.**  Folded stages start with LUT ROMs; the ROMs that save
+  the most LUTs per block-RAM tile move to block RAM while that lowers the
+  larger of the LUT and BRAM shares of the budget, or while the LUTs do not
+  fit.  A ROM that saves fewer than 64 LUTs per tile stays in LUTs.
 
 Latency is the longest path through the graph, in clocks without stalls.  The
 device profile (`digitalify/device.py`) supplies the DSP multiplier width (for
@@ -301,9 +317,9 @@ quantities:
   signed digits of each weight) times the adder width.  With a signed input
   the adders are sign-extended over the whole sum width.  After a ReLU the
   input is unsigned and the adders are about half as wide.
-* **Folded `linear`**: the active multiplier lanes and their weight-ROM bits.
-  Synthesis removes a lane whose weights are all zero, which matters for
-  depthwise layers lowered as dense matrices.
+* **Folded `linear`**: the active multiplier lanes and their weight-ROM bits
+  (in LUTs) or block-RAM tiles.  Synthesis removes a lane whose weights are
+  all zero, which matters for depthwise layers lowered as dense matrices.
 * **Registered bits**: the bits of every pipeline and skid register.
 * **Line buffers and window registers.**
 * **Joins**: adder and requantisation widths of `add`.
@@ -319,7 +335,10 @@ fitted on Vivado's per-stage utilisation (`report_utilization
 * A line buffer of at least 640 bits goes to block RAM.  Of the `KH - 1`
   buffers, only the one read into the window register does; the others are
   LUTRAM.
-* Weight ROMs stay in LUTs.
+* A weight ROM in LUTs stays in LUTs.  A weight ROM in block RAM stores only
+  its distinct varying bit columns (constant columns become logic, identical
+  ones are shared), and its depth is not split: it takes the cheapest RAMB18
+  or RAMB36 shape that holds it whole.
 * FIFOs follow the rule in section 4.
 
 `digitalify/calibration.py` synthesises the benchmark networks under several
@@ -378,8 +397,8 @@ digitalify/
   rules, so a wrapper only renames them.
 * Pipeline registers are chosen per stage type, not from timing.
 * The resource model is calibrated for 7-series only.
-* Weight ROMs of folded stages stay in LUTs, which dominates the LUTs of large
-  folded MLPs.
+* UltraRAM is not used.  On UltraScale+ it cannot be initialised by the
+  bitstream, so weights in UltraRAM would need a loading interface.
 * In a fully parallel stage whose requantisation product follows the `acc`
   register directly (no ReLU), synthesis absorbs that register into the DSP.
   The last tree level plus the bias then becomes the critical path.

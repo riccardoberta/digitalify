@@ -77,6 +77,21 @@ class LinearOperator(VHDLOperator):
     def folded(self, node: IRNode) -> bool:
         return self.fold(node) != tuple(node.attrs["weight"].shape)
 
+    def memory(self, node: IRNode) -> str:
+        """Where the stage keeps its weights: ``"bram"`` (block RAM, folded
+        stages only) or ``"lut"`` (a distributed ROM when folded, constants
+        in the logic when fully parallel)."""
+        choice = self.memory_choice or node.attrs.get("memory") or "lut"
+        if choice not in ("lut", "bram"):
+            raise ValueError(f"Node '{node.name}': weight memory must be 'lut' or 'bram', got {choice!r}.")
+        return choice if self.folded(node) else "lut"
+
+    def _fetch_registers(self, node: IRNode) -> int:
+        """Registers between the weight-ROM address and the products: block
+        RAM has a synchronous read and an output register; "products" adds
+        a fabric register (after the block RAM, or after a LUT ROM)."""
+        return 2 * (self.memory(node) == "bram") + int("products" in self.pipeline)
+
     def node_latency(self, node: IRNode) -> int:
         if self.folded(node):
             out_f, in_f = node.attrs["weight"].shape
@@ -84,7 +99,7 @@ class LinearOperator(VHDLOperator):
             has_requant = (node.attrs.get("requant") is not None
                            or node.attrs.get("thresholds") is not None)
             return (1 + (out_f // pe) * (in_f // simd) + 1
-                    + ("products" in self.pipeline) + len(self._mac_cuts(simd))
+                    + self._fetch_registers(node) + len(self._mac_cuts(simd))
                     + self._tail_registers(node))
         return 1 + len(self._mac_cuts(node.attrs["weight"].shape[1])) + self._tail_registers(node)
 
@@ -126,7 +141,7 @@ class LinearOperator(VHDLOperator):
         if self.folded(node):
             pe, simd = self.fold(node)
             return (f"folded: PE={pe}, SIMD={simd}, {(out_f // pe) * (in_f // simd)} clocks "
-                    f"per beat, {pe * simd} multipliers"
+                    f"per beat, {pe * simd} multipliers, weights in {self.memory(node).upper()}"
                     + (f", pipeline: {self.pipeline.describe()}" if self.pipeline else ""))
         return "fully parallel" + (f", pipeline: {self.pipeline.describe()}" if self.pipeline else "")
 
@@ -494,12 +509,20 @@ class LinearOperator(VHDLOperator):
         nf, sf = out_f // pe, in_f // simd
         rq = a.get("requant")
         thr = a.get("thresholds") is not None
-        reg_fetch = "products" in self.pipeline
+        reg_fetch = self._fetch_registers(node) > 0
+        in_bram = self.memory(node) == "bram"
         reg_acc = "acc" in self.pipeline
         reg_mult = "mult" in self.pipeline and (rq is not None or thr)
 
+        wb = a["weight_dtype"].bits
         rom = []
         for g in range(nf):
+            if in_bram:      # flat words, lane (pe, simd) at bits (pe*SIMD + simd)*W_W
+                for s in range(sf):
+                    word = weight[g * pe:(g + 1) * pe, s * simd:(s + 1) * simd].reshape(-1)
+                    rom.append('"' + "".join(format(int(v) & ((1 << wb) - 1), f"0{wb}b")
+                                             for v in word[::-1]) + '"')
+                continue
             for s in range(sf):
                 lanes = [self.aggregate([self._w_lit(node, weight[g * pe + p, s * simd + k])
                                          for k in range(simd)], " " * 16) for p in range(pe)]
@@ -511,11 +534,21 @@ class LinearOperator(VHDLOperator):
             f"    constant NF   : natural := {nf};    -- neuron folds",
             f"    constant SF   : natural := {sf};    -- synapse folds",
             "",
-            "    -- Weight ROM: WROM(nf * SF + sf)(pe)(simd) = W[nf*PE + pe][sf*SIMD + simd]",
             "    type wlane_t is array(0 to SIMD - 1) of signed(W_W - 1 downto 0);",
             "    type wword_t is array(0 to PE - 1) of wlane_t;",
+        ] + ([
+            "    -- Weight ROM in block RAM: word nf * SF + sf holds W[nf*PE + pe][sf*SIMD + simd]",
+            "    -- at bits (pe * SIMD + simd) * W_W; read into w_rd, then the output register f_w",
+            "    type wrom_t is array(0 to NF * SF - 1) of std_logic_vector(PE * SIMD * W_W - 1 downto 0);",
+            f"    signal WROM : wrom_t := {self.aggregate(rom)};      -- a signal: Vivado maps it to block RAM",
+            "    attribute rom_style : string;",
+            '    attribute rom_style of WROM : signal is "block";',
+            "    signal w_rd : std_logic_vector(PE * SIMD * W_W - 1 downto 0);",
+        ] if in_bram else [
+            "    -- Weight ROM: WROM(nf * SF + sf)(pe)(simd) = W[nf*PE + pe][sf*SIMD + simd]",
             "    type wrom_t  is array(0 to NF * SF - 1) of wword_t;",
             f"    constant WROM : wrom_t := {self.aggregate(rom)};",
+        ]) + [
             "",
             "    type simd_vec_t is array(0 to SIMD - 1) of signed(SUM_W - 1 downto 0);",
             "    type pe_sum_t   is array(0 to PE - 1) of signed(SUM_W - 1 downto 0);",
@@ -524,7 +557,8 @@ class LinearOperator(VHDLOperator):
             "    signal busy       : std_logic := '0';",
             "    signal last_issue : std_logic;",
             "    signal x_reg      : std_logic_vector(IN_F * X_W - 1 downto 0);",
-            "    signal widx       : natural range 0 to NF * SF - 1 := 0;",
+            # no initial value in block RAM, so the address register can be packed into it
+            "    signal widx       : natural range 0 to NF * SF - 1" + ("" if in_bram else " := 0") + ";",
             "    signal sf_cnt     : natural range 0 to SF - 1 := 0;",
             "    signal nf_cnt     : natural range 0 to NF - 1 := 0;",
             "    signal accs       : pe_sum_t;",
@@ -609,11 +643,57 @@ class LinearOperator(VHDLOperator):
                 "    signal f_w : wword_t;",
                 "    signal f_x : std_logic_vector(SIMD * X_W - 1 downto 0);",
             ]
-            body += clocked(
-                "fetch", "Pipeline register: weight-ROM word and input slice", "f_v",
-                tag_copy("i", "f") + "\n"
-                "                f_w <= WROM(widx);\n"
-                "                f_x <= x_reg(SIMD * X_W - 1 downto 0);\n")
+            if in_bram:
+                # block RAM read (w_rd), its output register (w_q with "products", else
+                # f_w), then with "products" a fabric register (f_w): the block's slow
+                # clock-to-out does not reach the multipliers
+                fabric = "products" in self.pipeline
+                decl += tag_decl("b") + [
+                    "    signal b_x : std_logic_vector(SIMD * X_W - 1 downto 0);",
+                ]
+                if fabric:
+                    decl += tag_decl("c") + [
+                        "    signal c_x : std_logic_vector(SIMD * X_W - 1 downto 0);",
+                        "    signal w_q : std_logic_vector(PE * SIMD * W_W - 1 downto 0);",
+                    ]
+                body += (
+                    "    -- Block RAM read (synchronous): the weight word of the issued item\n"
+                    "    rom_read : process(clk)\n"
+                    "    begin\n"
+                    "        if rising_edge(clk) then\n"
+                    "            if ce = '1' then\n"
+                    "                w_rd <= WROM(widx);\n"
+                    "            end if;\n"
+                    "        end if;\n"
+                    "    end process rom_read;\n\n")
+                body += clocked(
+                    "bram_stage", "Tags and input slice alongside the block RAM read", "b_v",
+                    tag_copy("i", "b") + "\n"
+                    "                b_x <= x_reg(SIMD * X_W - 1 downto 0);\n")
+                word, last = "w_rd", "b"
+                if fabric:
+                    body += clocked(
+                        "bram_out", "Block RAM output register: weight word and input slice", "c_v",
+                        tag_copy("b", "c") + "\n"
+                        "                w_q <= w_rd;\n"
+                        "                c_x <= b_x;\n")
+                    word, last = "w_q", "c"
+                body += clocked(
+                    "fetch", ("Pipeline register (fabric)" if fabric else "Block RAM output register")
+                    + ": weight word and input slice", "f_v",
+                    tag_copy(last, "f") + "\n"
+                    "                for p in 0 to PE - 1 loop\n"
+                    "                    for s in 0 to SIMD - 1 loop\n"
+                    f"                        f_w(p)(s) <= signed({word}((p * SIMD + s + 1) * W_W - 1 downto (p * SIMD + s) * W_W));\n"
+                    "                    end loop;\n"
+                    "                end loop;\n"
+                    f"                f_x <= {last}_x;\n")
+            else:
+                body += clocked(
+                    "fetch", "Pipeline register: weight-ROM word and input slice", "f_v",
+                    tag_copy("i", "f") + "\n"
+                    "                f_w <= WROM(widx);\n"
+                    "                f_x <= x_reg(SIMD * X_W - 1 downto 0);\n")
             src, w_src, x_bus = "f", "f_w", "f_x"
 
         # ---- MAC segments (products, SIMD adder tree), then the accumulator

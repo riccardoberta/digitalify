@@ -69,6 +69,47 @@ def bram_tiles(depth: int, width: int) -> float:
     return best / 2
 
 
+#: RAMB36 aspect ratios (depth, width), simple dual port up to 72 bits.
+_RAMB36 = ((32768, 1), (16384, 2), (8192, 4), (4096, 9), (2048, 18), (1024, 36), (512, 72))
+
+
+def rom_tiles(depth: int, width: int) -> float:
+    """36 Kb tiles of a block-RAM ROM: Vivado does not split a ROM's depth
+    over several primitives when one aspect ratio holds it whole; it takes
+    the cheapest RAMB18 (0.5) or RAMB36 shape that does."""
+    if width <= 0:
+        return 0.0
+    whole = [math.ceil(width / w) * 0.5 for d, w in _RAMB18 if d >= depth] +             [math.ceil(width / w) * 1.0 for d, w in _RAMB36 if d >= depth]
+    return min(whole) if whole else bram_tiles(depth, width)
+
+
+def rom_words(W, pe: int, simd: int) -> np.ndarray:
+    """The weight-ROM words of a folded stage: word ``nf * SF + sf`` holds
+    ``W[nf*PE + pe][sf*SIMD + simd]`` for every ``(pe, simd)``."""
+    out_f, in_f = W.shape
+    nf, sf = out_f // pe, in_f // simd
+    return np.asarray(W).reshape(nf, pe, sf, simd).transpose(0, 2, 1, 3).reshape(nf * sf, pe * simd)
+
+
+_ROM_WIDTH: dict = {}
+
+
+def rom_bits(W, pe: int, simd: int, wb: int) -> int:
+    """Bit columns of a folded stage's ROM that synthesis keeps: constant
+    columns become logic constants and identical columns are shared, so
+    only the distinct varying ones are stored (block-sparse depthwise
+    matrices and shallow ROMs have many of the others)."""
+    key = (W.shape, hash(np.asarray(W).tobytes()), pe, simd, wb)
+    if key not in _ROM_WIDTH:
+        words = rom_words(W, pe, simd).astype(np.int64)
+        bits = ((words[..., None] >> np.arange(wb)) & 1).reshape(words.shape[0], -1)
+        varying = bits[:, (bits != bits[0]).any(axis=0)]
+        if len(_ROM_WIDTH) > 4096:
+            _ROM_WIDTH.clear()
+        _ROM_WIDTH[key] = int(np.unique(varying, axis=1).shape[1]) if varying.size else 0
+    return _ROM_WIDTH[key]
+
+
 def lut_rom(depth: int, width: int) -> float:
     """LUT6 count of a depth x width memory in distributed logic / LUTRAM."""
     return width * math.ceil(depth / 64) * (1 + (depth > 64) * 0.25)
@@ -115,7 +156,7 @@ def stage_features(node, plan=None, device=None, rules: Rules | None = None) -> 
     op = node.op_type
     fold = plan.fold_of(node.name) if plan is not None else None
     pipe = plan.pipeline_of(node.name) if plan is not None else None
-    handler = OPERATOR_REGISTRY[op](pipe, fold, dev)
+    handler = OPERATOR_REGISTRY[op](pipe, fold, dev, plan.memory_of(node.name) if plan is not None else None)
     xb, yb = node.input_dtype.bits, node.output_dtype.bits
     out_bits = node.out_features * yb
     f = {f"is_{op}": 1.0, "skid_bits": float(out_bits), "dsps": 0.0, "brams": 0.0}
@@ -232,14 +273,22 @@ def _linear_features(node, handler, dev: Device, rules: Rules) -> dict[str, floa
             f["vmul_bits"] = float(n_mul * xb * wb)
         f["tree_bits"] = float(np.maximum(active.sum(axis=1) - 1, 0).sum() * sb)
         f["acc_bits"] = float(pe * (sb + ab))                       # accumulators + finalisation
-        f["rom_lut"] = lut_rom(nf * sf, n_mul * wb)
+        in_bram = handler.memory(node) == "bram"
+        if in_bram:
+            f["brams"] += rom_tiles(nf * sf, rom_bits(W, pe, simd, wb))
+        else:
+            f["rom_lut"] = lut_rom(nf * sf, rom_bits(W, pe, simd, wb))
         f["xreg_bits"] = float(in_f * xb)
         f["rot_bits"] = float(in_f * xb) if sf > 1 else 0.0
         f["outbuf_bits"] = float(out_f * yb)
         f["fold_ctrl"] = float(math.ceil(math.log2(nf * sf + 1)))
         reg = pe * sb                                             # accumulators
+        if in_bram:                                               # x slice beside the block RAM's
+            reg += 2 * simd * xb                                  # read and output registers
         if "products" in pipe:
-            reg += n_mul * (wb + xb) + n_mul * (xb + wb)          # ROM word + x slice, products
+            reg += n_mul * (wb + xb)                              # ROM word + x slice (fabric)
+        if "products" in pipe:
+            reg += n_mul * (xb + wb)                              # products
         for level in handler._mac_cuts(simd):
             if level:
                 reg += math.ceil(simd / 2 ** level) * pe * sb

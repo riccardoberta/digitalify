@@ -28,16 +28,19 @@ from digitalify.device import get_device
 @dataclass(frozen=True)
 class CalibrationRun:
     """One network under one plan.  ``fps=None``: fully parallel;
-    ``pipeline=False``: every pipeline register removed."""
+    ``pipeline=False``: every pipeline register removed; ``memory``: where
+    every folded stage keeps its weights (``"lut"`` or ``"bram"``)."""
 
     case: str
     fps: float | None = None
     pipeline: bool = True
+    memory: str = "lut"
 
     @property
     def name(self) -> str:
         fps = "parallel" if self.fps is None else f"{self.fps:g}fps"
-        return f"{self.case}@{fps}" + ("" if self.pipeline else "-nopipe")
+        return (f"{self.case}@{fps}" + ("" if self.pipeline else "-nopipe")
+                + ("" if self.memory == "lut" else f"-{self.memory}"))
 
 
 def _extra_cases() -> dict[str, Callable]:
@@ -71,10 +74,15 @@ DEFAULT_RUNS: list[CalibrationRun] = [
     CalibrationRun("resnet_tiny", 20e3), CalibrationRun("resnet_tiny", 5e3),
     CalibrationRun("res_mlp"), CalibrationRun("res_mlp", 5e6),
     CalibrationRun("inception_tiny", 80e3), CalibrationRun("inception_tiny", 20e3),
+    # weight ROMs in block RAM
+    *[CalibrationRun(case, fps, memory="bram") for case, fps in (
+        ("jet_mlp", 2e6), ("anomaly_ae", 1e6), ("anomaly_ae", 0.25e6), ("mnist_cnn", 20e3),
+        ("cifar_cnn", 10e3), ("cifar_cnn", 2.5e3), ("mobilenet_tiny", 50e3), ("kws_1d", 100e3),
+        ("lut_cnn", 50e3), ("mlp_w8", 5e6), ("resnet_tiny", 5e3), ("res_mlp", 5e6))],
 ]
 
-#: The runs added with branching networks (calibrated after the others).
-DAG_RUNS = [r for r in DEFAULT_RUNS if r.case in ("resnet_tiny", "res_mlp", "inception_tiny")]
+#: The runs with weight ROMs in block RAM.
+BRAM_RUNS = [r for r in DEFAULT_RUNS if r.memory == "bram"]
 
 
 def build_case(case: str):
@@ -91,9 +99,13 @@ def build_case(case: str):
 def plan_for(run: CalibrationRun, device):
     import digitalify
     model = build_case(run.case)
-    plan = digitalify.plan(model, device=device, fps=run.fps)
+    linear = {n for n, k in digitalify.plan(model, device=device, fps=run.fps).nodes.items()
+              if k["op"] == "linear"}
+    fixed = {n: {"memory": run.memory} for n in linear}
+    plan = digitalify.plan(model, device=device, fps=run.fps, fixed=fixed)
     if not run.pipeline:
-        fixed = {n: {"pipeline": []} for n in plan.nodes}
+        for n in plan.nodes:
+            fixed.setdefault(n, {})["pipeline"] = []
         plan = digitalify.plan(model, device=device, fps=run.fps, fixed=fixed)
     return model, plan
 

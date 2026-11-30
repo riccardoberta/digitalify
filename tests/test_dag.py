@@ -299,3 +299,15 @@ def test_folded_cnn_meets_its_estimate(ghdl):
     r = digitalify.simulate(m, plan=p, n_vectors=n, backpressure=False, ghdl_path=ghdl)
     assert r.passed
     assert (r.cycles - r.first_output) / (n - 1) <= p.estimate["clocks_per_inference"] * 1.01
+
+
+def test_strided_conv_behind_a_join_meets_its_estimate(ghdl):
+    """A strided folded conv fed by a join stalls its producer, whose
+    upstream has no slack: the smoothing FIFO must absorb that too."""
+    from digitalify.benchmark import SUITE
+    m = SUITE["inception_tiny"].build()
+    p = digitalify.plan(m, fps=2e4)
+    n = 3
+    r = digitalify.simulate(m, plan=p, n_vectors=n, backpressure=False, ghdl_path=ghdl)
+    assert r.passed
+    assert (r.cycles - r.first_output) / (n - 1) <= p.estimate["clocks_per_inference"] * 1.01

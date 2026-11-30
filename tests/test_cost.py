@@ -49,7 +49,7 @@ def test_features_follow_the_architecture(jet):
     fp, ff = stage_features(node, par), stage_features(node, fold)
     assert fp["cmul_terms"] > 0 and "vmul_bits" not in fp          # constant products
     assert ff["vmul_bits"] > 0 and "cmul_terms" not in ff          # multipliers + weight ROM
-    assert ff["rom_lut"] + ff["brams"] > 0
+    assert ff.get("rom_lut", 0) + ff["brams"] > 0
 
 
 def test_plan_estimates_resources(jet):

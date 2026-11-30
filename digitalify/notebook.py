@@ -6,7 +6,7 @@ Jupyter interface: plan, inspect, edit, build and simulate a network.
 >>> ui                     # last line of a cell: shows the editor
 
 The editor shows the device and the target, one row of knobs per stage
-(folding, pipeline registers, thresholds; the depth of the FIFOs in front
+(folding, weight memory, pipeline registers, thresholds; the depth of the FIFOs in front
 of the branch joins) and the plan's estimates, which update at every
 change.  "Re-plan" applies a new device / target and keeps
 the knobs changed by hand; "Build VHDL", "Simulate" and "Save plan" act on
@@ -41,6 +41,8 @@ def plan_html(plan: Plan) -> str:
         est = k.get("estimate", {})
         if k["op"] == "linear":
             fold = "parallel" if est.get("parallel") else f"{k['fold'][0]} &times; {k['fold'][1]}"
+            if not est.get("parallel") and k.get("memory") == "bram":
+                fold += ", weights in BRAM"
             thr = "yes" if k["thresholds"] else "no"
         elif k["op"] == "fifo":
             fold, thr = (f"depth {k['depth']}" if k["depth"] else "none (wired)"), "&ndash;"
@@ -227,7 +229,10 @@ class PlanEditor:
                                                     layout=w.Layout(width="110px"))
                 ws["thresholds"] = w.Checkbox(value=bool(knobs["thresholds"]), description="thresholds",
                                               indent=False, layout=w.Layout(width="100px"))
-                row = [label, ws["fold"], *(ws[f] for f in LINEAR_FLAGS[:2]), ws["tree_every"],
+                ws["memory"] = w.Dropdown(options=[("weights: LUT", "lut"), ("weights: BRAM", "bram")],
+                                          value=knobs.get("memory") or "lut", layout=w.Layout(width="140px"),
+                                          tooltip="Where a folded stage keeps its weights")
+                row = [label, ws["fold"], ws["memory"], *(ws[f] for f in LINEAR_FLAGS[:2]), ws["tree_every"],
                        *(ws[f] for f in LINEAR_FLAGS[2:4]), ws["mult_depth"], ws["round"], ws["thresholds"]]
             elif knobs["op"] == "fifo":
                 lag = int(node.attrs.get("lag", 0))
@@ -260,6 +265,7 @@ class PlanEditor:
                     stages.append(f"{flag}:{n}" if n > 1 else flag)
             knobs["pipeline"] = stages
             knobs["thresholds"] = bool(ws["thresholds"].value)
+            knobs["memory"] = ws["memory"].value
         elif knobs["op"] == "fifo":
             knobs["depth"] = int(ws["depth"].value)
         else:

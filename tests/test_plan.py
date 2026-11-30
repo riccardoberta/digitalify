@@ -181,8 +181,12 @@ def test_check_rejects_bad_plans(mlp):
     with pytest.raises(ValueError, match="cannot use pipeline"):
         digitalify.convert(mlp, plan=bad)
     bad = json.loads(json.dumps(p))
-    bad["nodes"]["linear_0"]["memory"] = "bram"
+    bad["nodes"]["linear_0"]["speed"] = 1
     with pytest.raises(ValueError, match="unknown knob"):
+        digitalify.convert(mlp, plan=bad)
+    bad = json.loads(json.dumps(p))
+    bad["nodes"]["linear_0"]["memory"] = "uram"
+    with pytest.raises(ValueError, match="memory must be"):
         digitalify.convert(mlp, plan=bad)
     with pytest.raises(ValueError, match="either a plan"):
         digitalify.convert(mlp, plan=p, pipeline=True)

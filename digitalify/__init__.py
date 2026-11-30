@@ -54,7 +54,7 @@ def _import(model, name, plan):
 
 
 def convert(model, output_dir: str | None = None, name: str | None = None,
-            pipeline=None, folding=None, plan=None, device=None) -> dict[str, str]:
+            pipeline=None, folding=None, plan=None, device=None, memory=None) -> dict[str, str]:
     """
     High-level entry point: QONNX → IR → VHDL.
 
@@ -82,10 +82,14 @@ def convert(model, output_dir: str | None = None, name: str | None = None,
         instead of fully in parallel.  Stage names are in ``ir.summary()``.
         ``pipeline`` applies to folded stages too (``"products"`` also
         registers the weight-ROM output).
+    memory : dict, optional
+        ``{linear_stage_name: "lut" | "bram"}``: where a folded stage keeps
+        its weights.  ``"lut"`` (default) is a distributed ROM; ``"bram"`` is
+        block RAM, read through two registers (two more clocks of latency).
     plan : Plan | path, optional
         Per-stage knobs from :func:`plan` (or a plan file saved from it,
         possibly edited): folding, pipeline and thresholds of every stage.
-        Excludes ``pipeline``, ``folding`` and ``device``.
+        Excludes ``pipeline``, ``folding``, ``memory`` and ``device``.
     device : str | Device, optional
         Target device (part, board or family, see :func:`get_device`); it
         sets how many registers ``pipeline=True`` puts on wide products.
@@ -98,7 +102,7 @@ def convert(model, output_dir: str | None = None, name: str | None = None,
     """
     plan = load_plan(plan) if plan is not None else None
     ir = _import(model, name, plan)
-    files = VHDLGenerator(pipeline, folding, device, plan).generate(ir)
+    files = VHDLGenerator(pipeline, folding, device, plan, memory).generate(ir)
 
     if output_dir is not None:
         import os
@@ -124,13 +128,14 @@ def simulate(
     inputs=None,
     plan=None,
     device=None,
+    memory=None,
 ):
     """
     QONNX → VHDL → self-checking testbench → GHDL simulation.
 
     The testbench compares the VHDL against the bit-exact integer reference
     model; use :func:`verify` to compare that reference with the original
-    QONNX model.  ``pipeline``, ``folding``, ``plan`` and ``device`` have the
+    QONNX model.  ``pipeline``, ``folding``, ``memory``, ``plan`` and ``device`` have the
     same meaning as in :func:`convert`.  With ``backpressure`` (default) the testbench throttles
     ``in_valid`` and ``out_ready`` pseudo-randomly; with False the reported
     cycle count measures full throughput.  ``inputs`` (integer, stream
@@ -153,7 +158,7 @@ def simulate(
 
     plan = load_plan(plan) if plan is not None else None
     ir = _import(model, name, plan)
-    vhdl_files = VHDLGenerator(pipeline, folding, device, plan).generate(ir)
+    vhdl_files = VHDLGenerator(pipeline, folding, device, plan, memory).generate(ir)
     tb_filename, tb_source = generate_testbench(ir, n_vectors=n_vectors, seed=seed,
                                                 backpressure=backpressure, inputs=inputs)
 

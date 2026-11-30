@@ -55,11 +55,17 @@ from digitalify.operators.base import normalize_pipeline
 PLAN_VERSION = 1
 
 #: Knobs per stage type, and the pipeline stages each type accepts.
-KNOBS = {"linear": ("fold", "pipeline", "thresholds"), "pool": ("pipeline",), "fifo": ("depth",)}
+KNOBS = {"linear": ("fold", "pipeline", "thresholds", "memory"), "pool": ("pipeline",), "fifo": ("depth",)}
+MEMORIES = ("lut", "bram")
 STAGES_OF = {"linear": ("products", "tree", "acc", "mult", "round"), "pool": ("pool",), "fifo": ()}
 
-#: Beats added to every suggested FIFO depth (rate jitter between branches).
+#: Beats added to every suggested FIFO depth that is not 0 (cycle-level
+#: effects the beat models leave out).
 FIFO_MARGIN = 2
+
+#: A weight ROM goes to block RAM only if it saves at least this many LUTs
+#: per 36 Kb tile.
+MIN_LUTS_PER_BRAM = 64
 
 
 @dataclass
@@ -97,6 +103,9 @@ class Plan:
     def fold_of(self, name: str) -> tuple[int, int] | None:
         fold = self.nodes.get(name, {}).get("fold")
         return tuple(int(v) for v in fold) if fold is not None else None
+
+    def memory_of(self, name: str) -> str | None:
+        return self.nodes.get(name, {}).get("memory")
 
     def pipeline_of(self, name: str):
         return normalize_pipeline(list(self.nodes.get(name, {}).get("pipeline", [])))
@@ -164,6 +173,7 @@ class Plan:
             if k["op"] == "linear":
                 pe, simd = k["fold"]
                 fold = "parallel" if est.get("parallel") else f"{pe} x {simd}"
+                fold += ", BRAM" if not est.get("parallel") and k.get("memory") == "bram" else ""
                 fold += ", thresholds" if k["thresholds"] else ""
             elif k["op"] == "fifo":
                 fold = f"depth {k['depth']}"
@@ -327,6 +337,7 @@ def make_plan(model, device=None, fps: float | None = None, clock_mhz: float | N
             knobs["fold"] = [out_f, in_f]
             knobs["pipeline"] = _linear_pipeline(node, dev)
             knobs["thresholds"] = node.attrs.get("thresholds") is not None
+            knobs["memory"] = "lut"                             # chosen after folding
         elif node.op_type == "fifo":
             knobs["depth"] = int(node.attrs.get("lag", 0))      # sized after folding
         else:
@@ -345,11 +356,14 @@ def make_plan(model, device=None, fps: float | None = None, clock_mhz: float | N
 
     fixed_fold = {n for n, k in fixed.items() if "fold" in k}
     fixed_depth = {n for n, k in fixed.items() if "depth" in k}
+    fixed_memory = {n for n, k in fixed.items() if "memory" in k}
     _fold_for_throughput(ir, plan, fixed_fold)
     limit = caps if caps else (None if fps else device_caps(dev))
     if limit:
-        _fold_for_resources(ir, plan, fixed_fold, limit, fixed_depth)
+        _fold_for_resources(ir, plan, fixed_fold, limit, fixed_depth, fixed_memory)
     _size_fifos(ir, plan, fixed_depth)
+    _assign_memory(ir, plan, fixed_memory, limit or {})
+    _size_fifos(ir, plan, fixed_depth)          # block RAM adds latency to its stage
     _estimate(ir, plan)
     return plan
 
@@ -409,6 +423,9 @@ def _validate_knobs(name: str, node, knobs: dict) -> None:
         raise ValueError(f"Stage '{name}' ({op}) cannot use pipeline stage(s) {wrong}; "
                          f"valid: {list(STAGES_OF[op])}.")
     if op == "linear":
+        if knobs.get("memory", "lut") not in MEMORIES:
+            raise ValueError(f"Stage '{name}': memory must be one of {list(MEMORIES)}, "
+                             f"got {knobs.get('memory')!r}.")
         fold = knobs.get("fold")
         if not (isinstance(fold, (list, tuple)) and len(fold) == 2 and all(isinstance(v, int) for v in fold)):
             raise ValueError(f"Stage '{name}': fold must be [PE, SIMD], got {fold!r}.")
@@ -479,7 +496,7 @@ def _fold_to(ir: IRGraph, plan: Plan, fixed_fold: set, budget: int | None) -> No
 
 
 def _fold_for_resources(ir: IRGraph, plan: Plan, fixed_fold: set, caps: dict,
-                        fixed_depth: set = frozenset()) -> None:
+                        fixed_depth: set = frozenset(), fixed_memory: set = frozenset()) -> None:
     """Lower the throughput until the estimated resources fit *caps*: the
     smallest clocks-per-inference budget whose plan fits (binary search over
     the budgets the folds can reach)."""
@@ -487,6 +504,7 @@ def _fold_for_resources(ir: IRGraph, plan: Plan, fixed_fold: set, caps: dict,
 
     def fits() -> bool:
         _size_fifos(ir, plan, fixed_depth)
+        _assign_memory(ir, plan, fixed_memory, caps)
         tot = estimate_resources(ir, plan)["total"]
         return all(tot[r] <= cap for r, cap in caps.items())
 
@@ -522,12 +540,52 @@ def _fold_for_resources(ir: IRGraph, plan: Plan, fixed_fold: set, caps: dict,
         plan.notes.append(f"target {fps:,.0f}/s lowered to {clock * 1e6 / found:,.0f}/s to fit {what}.")
 
 
+def _assign_memory(ir: IRGraph, plan: Plan, fixed_memory: set, caps: dict) -> None:
+    """Choose where folded stages keep their weights.  Starting from LUT
+    ROMs, the ROMs that save the most LUTs per block-RAM tile move to block
+    RAM while that lowers the larger of the LUT and block-RAM shares of the
+    budget (``caps``, completed with the device), or while the LUTs exceed
+    it.  A ROM that saves fewer than ``MIN_LUTS_PER_BRAM`` LUTs per tile
+    stays in LUTs, and block RAM never exceeds its cap."""
+    from digitalify.cost import estimate_resources, load_model
+
+    model = load_model(plan.device)
+    free = [n for n in ir.nodes if n.op_type == "linear" and n.name not in fixed_memory]
+    for node in free:
+        plan.nodes[node.name]["memory"] = "lut"
+    cands = []
+    for node in free:
+        if tuple(plan.fold_of(node.name)) == tuple(node.attrs["weight"].shape):
+            continue
+        lut = model.stage(node, plan)
+        plan.nodes[node.name]["memory"] = "bram"
+        bram = model.stage(node, plan)
+        plan.nodes[node.name]["memory"] = "lut"
+        gain, tiles = lut["luts"] - bram["luts"], bram["brams"] - lut["brams"]
+        if tiles > 0 and gain >= MIN_LUTS_PER_BRAM * tiles:
+            cands.append((gain / tiles, gain, tiles, node.name))
+    if not cands:
+        return
+    total = estimate_resources(ir, plan, model)["total"]
+    caps = {**device_caps(plan.device), **caps}
+    cap_l, cap_b = max(caps["luts"], 1), caps["brams"]
+    luts, brams = total["luts"], total["brams"]
+    for _, gain, tiles, name in sorted(cands, reverse=True):
+        if brams + tiles > cap_b:
+            continue
+        before = max(luts / cap_l, brams / cap_b)
+        after = max((luts - gain) / cap_l, (brams + tiles) / cap_b)
+        if luts > cap_l or after < before:
+            plan.nodes[name]["memory"] = "bram"
+            luts, brams = luts - gain, brams + tiles
+
+
 def _handler_of(plan: Plan):
     from digitalify.operators.registry import OPERATOR_REGISTRY
 
     def handler(node):
         return OPERATOR_REGISTRY[node.op_type](plan.pipeline_of(node.name), plan.fold_of(node.name),
-                                               plan.device)
+                                               plan.device, plan.memory_of(node.name))
     return handler
 
 
@@ -547,7 +605,8 @@ def suggest_fifo_depths(ir: IRGraph, handler_of) -> dict:
     out = {name: d + FIFO_MARGIN if d > 0 else 0 for name, d in depths.items()}
     service = {n.name: _stage_clocks(n, handler_of(n).folding) / max(n.in_pixels, n.out_pixels)
                for n in ir.nodes if n.op_type == "linear"}
-    out.update(smoothing_depths(ir, service, float(clocks)))
+    out.update({name: d + FIFO_MARGIN if d > 0 else 0
+                for name, d in smoothing_depths(ir, service, float(clocks)).items()})
     return out
 
 

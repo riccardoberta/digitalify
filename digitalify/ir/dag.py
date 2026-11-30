@@ -232,6 +232,19 @@ def _frame_period(need: np.ndarray, dense: np.ndarray, ready: np.ndarray, p: flo
     return last[-1] - last[-2]
 
 
+def _peak_period(by_name: dict, name: str, service: dict[str, float]) -> float:
+    """Clocks per beat at which stage *name* can produce after a stall: a
+    linear stage at its own service time; any other stage (a join, a pool,
+    an elementwise stage) no faster than the slowest linear stage it waits
+    for, found back through its inputs; the network input one beat per clock."""
+    if name not in by_name:
+        return 1.0
+    node = by_name[name]
+    if node.op_type == "linear":
+        return float(service.get(name, 1))
+    return max([_peak_period(by_name, s, service) for s in node.input_names] + [1.0])
+
+
 def smoothing_depths(ir: IRGraph, service: dict[str, float], period: float) -> dict[str, int]:
     """Depth of every smoothing ``fifo`` (in front of a linear stage on an
     image): the beats that must wait so that the linear stage, folded to
@@ -242,8 +255,8 @@ def smoothing_depths(ir: IRGraph, service: dict[str, float], period: float) -> d
     and columns a stride skips, then emits a row of windows as fast as the
     border is generated; a folded stage behind it idles in the gaps unless
     windows wait for it.  :func:`_frame_period` follows the chain beat by
-    beat (producer at its own peak rate, ``service`` of a linear producer or
-    one beat per clock); the depth is the smallest that keeps the period."""
+    beat (producer at its peak rate, see :func:`_peak_period`); the depth is
+    the smallest that keeps the period."""
     by_name = {n.name: n for n in ir.nodes}
     net = None
     out: dict[str, int] = {}
@@ -257,7 +270,9 @@ def smoothing_depths(ir: IRGraph, service: dict[str, float], period: float) -> d
             continue
         net = net if net is not None else network_need(ir)
         ready = np.maximum(net[producer], 0).astype(float)
-        p = float(service.get(producer, 1)) if producer in by_name else 1.0
+        p = _peak_period(by_name, producer, service)
+        if producer in by_name:          # nor faster than its average rate: what comes before
+            p = max(p, period / frame)   # it has no slack to make up for a stall
         key = (hash(need.tobytes()), hash(dense.tobytes()), hash(ready.tobytes()), p, c, period)
         if key not in _SMOOTH_CACHE:
             best = _frame_period(need, dense, ready, p, c, len(need), period)

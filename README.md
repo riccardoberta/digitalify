@@ -78,6 +78,7 @@ A plan holds the knobs of every stage:
 | Stage | Knob | Meaning |
 |---|---|---|
 | `linear` | `fold: [PE, SIMD]` | `PE` outputs × `SIMD` inputs per clock; `[out, in]` is fully parallel |
+| `linear` | `memory` | where a folded stage keeps its weights: `lut` (distributed ROM) or `bram` (block RAM) |
 | `linear` | `pipeline` | registers inside the stage (see [Pipelining](#pipelining)) |
 | `linear` | `thresholds` | requantise with threshold comparisons (`true`) or a multiplier (`false`) |
 | `pool` | `pipeline` | `["pool"]`: a register halfway through the window tree |
@@ -88,13 +89,14 @@ The planner chooses them as follows:
 * **Folding.** Each `linear` stage gets the fewest multipliers that keep up with `fps` at the clock, and ties go to fewer PEs. The default clock is the device's nominal one: 200 MHz on 7-series, 300 MHz on UltraScale(+), 350 MHz on Versal. If a stage cannot keep up (a padding stage, or a knob you fixed), the plan says so, and the other stages are balanced to that bottleneck.
 * **Budget.** `budget` is a share of every resource (`0.5`) or counts and shares per resource (`{"luts": 20000, "dsps": 0.1}`). Without `fps` the planner finds the fastest plan that fits the budget, or the whole device. With both, the target is lowered when it does not fit, and a note says so.
 * **Pipelining.** Every register the stage can use. Wide requantisation products also get as many registers as the device's DSP multiplier needs (25 × 18 on 7-series, 27 × 18 on UltraScale(+), 27 × 24 on Versal).
+* **Weight memory.** Fully parallel stages have their weights in the logic. Folded stages start with LUT ROMs. The ROMs that save the most LUTs per block-RAM tile then move to block RAM, as long as that lowers the larger of the LUT and BRAM shares of the budget (or the device), or the LUTs do not fit. A ROM that saves fewer than 64 LUTs per tile stays in LUTs.
 * **Thresholds.** The `"auto"` rule of `from_qonnx` (see [Threshold activations](#threshold-activations)).
 * **FIFO depths.** These are the depths that keep the planned rate without deadlock (see [Branches and FIFOs](#branches-and-fifos)).
 * **Your edits.** `keep=` takes an edited plan. Every knob that differs from what the planner suggests for that plan's own device and objective stays fixed, and the rest are re-planned. The editor's **Re-plan** works this way. `fixed={"linear_1": {"fold": (2, 40)}}` fixes knobs from code.
 
 The estimates are:
 
-* **Throughput.** Clocks per inference in steady state, set by the slowest stage. GHDL simulations of the benchmark networks reach it within 2 %.
+* **Throughput.** Clocks per inference in steady state, set by the slowest stage. GHDL simulations of the benchmark CNNs, at two or three throughputs each, reach it within 1 %.
 * **Latency.** Clocks without stalls along the slowest path.
 * **Resources.** LUT, FF, DSP and BRAM from the [resource model](#resource-model).
 
@@ -111,7 +113,7 @@ print(p.summary())
 # Resources (estimated, whole network): 9,157 LUT (44%), 17,093 FF (41.1%), 0 DSP (0%), 6.5 BRAM (13%)
 ```
 
-Without a plan, `convert` and `simulate` take the knobs directly: `folding={"linear_0": (2, 3)}`, `pipeline=True` (or a list of registers) and `device=`. Stages without a knob are fully parallel with one register.
+Without a plan, `convert` and `simulate` take the knobs directly: `folding={"linear_0": (2, 3)}`, `memory={"linear_0": "bram"}`, `pipeline=True` (or a list of registers) and `device=`. Stages without a knob are fully parallel with one register.
 
 ## Supported QONNX patterns
 
@@ -218,6 +220,8 @@ A convolution is `[pad] → swg → linear`: the window beat feeds the same matr
 
 A fully parallel `linear` stage has one multiplier per weight, with the weights as constants, and takes one beat per clock. Folded with `(PE, SIMD)`, it computes `PE` outputs × `SIMD` inputs per clock with the weights in a ROM, and takes `(out/PE)·(in/SIMD)` clocks per beat. `PE` must divide the outputs and `SIMD` the inputs. The next beat is accepted while the last work item of the current one is issued, so there is no bubble between beats.
 
+The weight ROM holds one word of `PE·SIMD` weights per clock of the fold. With `memory="lut"` it is a constant array that synthesis builds from LUTs. With `memory="bram"` it is an initialised array signal with `rom_style = "block"`, which Vivado maps to block RAM. It is read through the synchronous read and the block RAM's output register, and, with the `"products"` register, a register in the fabric, so the stage keeps its clock rate and gets two clocks more latency than with a LUT ROM.
+
 ### Pipelining
 
 The `pipeline` knob places registers inside a `linear` stage:
@@ -254,14 +258,15 @@ A FIFO deeper than 64 words with at least 9216 bits goes to block RAM, smaller o
 
 * a variable product wider than 64 bits (width × width) uses DSP blocks; constant products never do;
 * a line buffer of at least 640 bits goes to block RAM;
-* weight ROMs stay in LUTs.
+* a weight ROM in block RAM stores only its distinct varying bit columns: constant columns become logic and identical columns are shared, which matters for shallow ROMs and depthwise layers. Its depth is not split: it takes the cheapest RAMB18 or RAMB36 shape that holds it whole;
+* a weight ROM in LUTs stays in LUTs.
 
-The 7-series model is fitted on 40 syntheses on an Artix-7 XC7A200T (392 stages): fully parallel and folded plans at two or three throughputs per network, plans without pipeline registers, and branching networks. Each network is predicted by a model fitted without it:
+The 7-series model is fitted on 52 syntheses on an Artix-7 XC7A200T (538 stages): fully parallel and folded plans at two or three throughputs per network, plans without pipeline registers, branching networks, and weight ROMs in block RAM. Each network is predicted by a model fitted without it:
 
 | Resource | Median error | Worst |
 |---|---:|---:|
-| LUT | 7 % | 42 % (fully parallel MLPs) |
-| FF | 4 % | 24 % |
+| LUT | 6 % | 43 % (fully parallel MLPs) |
+| FF | 3 % | 25 % |
 | DSP | exact | exact |
 | BRAM | exact | exact |
 

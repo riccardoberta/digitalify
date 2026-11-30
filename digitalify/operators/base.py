@@ -127,11 +127,12 @@ class VHDLOperator(ABC):
     is ``ce``.
     """
 
-    def __init__(self, pipeline=None, folding=None, device=None):
+    def __init__(self, pipeline=None, folding=None, device=None, memory=None):
         from digitalify.device import get_device
         self.pipeline = normalize_pipeline(pipeline)
         self.folding = folding
         self.device = get_device(device)
+        self.memory_choice = memory      # where a stage keeps its data ("lut", "bram"), if it has a choice
 
     def node_latency(self, node: IRNode) -> int:
         """Clocks from accepting a beat to its result reaching the core output
