@@ -44,8 +44,11 @@ class CalibrationRun:
 
 
 def _extra_cases() -> dict[str, Callable]:
-    from digitalify.benchmark import _cnn, _mlp
+    from digitalify.benchmark import _cnn, _encoder, _mlp
     return {
+        "tf_wide": _cnn((16, 8), [dict(type="linear", out=32, relu=False, bits=8)] + _encoder(32, 4, 64)
+                        + [dict(type="mean_tokens"), dict(type="linear", out=4, relu=False, bits=8)],
+                        weight_bits=8, act_bits=8, name="tf_wide", seed=26),
         "lstm_stack": _cnn((49, 10), [dict(type="lstm", hidden=16), dict(type="lstm", hidden=16),
                                       dict(type="last"), dict(type="linear", out=12, relu=False, bits=8)],
                            weight_bits=8, act_bits=8, name="lstm_stack", seed=25),
@@ -90,6 +93,9 @@ DEFAULT_RUNS: list[CalibrationRun] = [
     # recurrent network: the lstm stage (gate unit folded or not, cell update)
     CalibrationRun("lstm_har", 1e5), CalibrationRun("lstm_har", 2e4), CalibrationRun("lstm_har", 5e3),
     CalibrationRun("lstm_stack", 5e4), CalibrationRun("lstm_stack", 1e4),
+    # transformer encoders: attention, layernorm, linears on every time step
+    CalibrationRun("tf_har", 1e4), CalibrationRun("tf_har", 2e3),
+    CalibrationRun("tf_wide", 1e4), CalibrationRun("tf_wide", 2e3),
 ]
 
 #: The runs with weight ROMs in block RAM.
@@ -103,6 +109,10 @@ UPSAMPLING_RUNS = [r for r in DEFAULT_RUNS if r.case in ("conv_ae", "unet_tiny")
 
 #: The runs of the recurrent network.
 RNN_RUNS = [r for r in DEFAULT_RUNS if r.case in ("lstm_har", "lstm_stack")]
+
+
+#: The runs of the transformer encoders.
+TRANSFORMER_RUNS = [r for r in DEFAULT_RUNS if r.case in ("tf_har", "tf_wide")]
 
 
 def build_case(case: str):

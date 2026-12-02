@@ -269,7 +269,7 @@ def _peak_period(by_name: dict, name: str, service: dict[str, float]) -> float:
     if name not in by_name:
         return 1.0
     node = by_name[name]
-    if node.op_type in ("linear", "lstm"):
+    if node.op_type in ("linear", "lstm", "attention", "layernorm"):
         return float(service.get(name, 1))
     p = max([_peak_period(by_name, s, service) for s in node.input_names] + [1.0])
     if node.out_pixels > node.in_pixels:     # upsample, unflatten: several beats per input beat
@@ -386,7 +386,22 @@ def schedule(ir: IRGraph, service: dict[str, float], period: float, frames: int 
         srcs = [emit[s] for s in node.input_names]
         e = np.empty(len(need))
         prev = -np.inf
-        if node.op_type in ("linear", "lstm"):
+        if node.op_type == "attention":
+            from digitalify.operators.transformer import AttentionOperator
+            beats, offs, _ = AttentionOperator().schedule(node)      # two banks
+            avail = srcs[0]
+            start = np.empty(len(avail))
+            ends: list[float] = []
+            for f in range(len(avail) // beats):
+                for b in range(beats):
+                    j = f * beats + b
+                    start[j] = max(avail[j], start[j - 1] + 1 if j else -np.inf,
+                                   ends[f - 2] + 1 if f >= 2 and b == 0 else -np.inf)
+                d = max(start[f * beats + beats - 1] + 1, ends[-1] + 1 if ends else -np.inf)
+                e[f * beats:(f + 1) * beats] = d + np.asarray(offs, dtype=float) + 1
+                ends.append(d + offs[-1])
+            take[(node.name, 0)] = start
+        elif node.op_type in ("linear", "lstm", "layernorm"):
             c = float(service.get(node.name, 1))
             avail = srcs[0][need]
             start = np.empty(len(need))

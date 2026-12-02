@@ -13,6 +13,7 @@ from digitalify.operators.activations import LUTOperator, ReLUOperator, RequantO
 from digitalify.operators.linear import LinearOperator
 from digitalify.operators.merge import AddOperator, ConcatOperator, FIFOOperator
 from digitalify.operators.recurrent import LSTMOperator
+from digitalify.operators.transformer import AttentionOperator, LayerNormOperator
 from digitalify.operators.window import (
     CropOperator,
     FlattenOperator,
@@ -28,6 +29,8 @@ from digitalify.operators.window import (
 OPERATOR_REGISTRY: dict[str, type] = {
     "linear": LinearOperator,
     "lstm": LSTMOperator,
+    "attention": AttentionOperator,
+    "layernorm": LayerNormOperator,
     "relu": ReLUOperator,
     "lut": LUTOperator,
     "requant": RequantOperator,

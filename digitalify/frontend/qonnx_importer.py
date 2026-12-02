@@ -25,6 +25,13 @@ stage stops where a tensor feeds several nodes (a branch):
     QuantLSTMCell (Brevitas QuantLSTM)            → lstm (sequence (T, C) in,
                                                     hidden states out)
     Gather of one time step of a sequence         → crop
+    MatMul on a sequence (T, C)                   → linear, per time step
+    multi-head self-attention (Q·K → Softmax → Quant → ·V, see
+        digitalify.frontend.attention)            → linear (QKV projection,
+                                                    per-channel requant) + attention
+    LayerNormalization → Quant                    → layernorm
+    ReduceMean over the time axis                 → global_pool (scale / T)
+    Transpose that only moves size-1 axes         → nothing (a reshape)
     Flatten / Reshape of an image → flatten (+ weight column permutation)
     Relu                                            → relu
     [Relu] Quant                                    → requant
@@ -82,6 +89,8 @@ from onnx import helper
 
 from digitalify.backend.vhdl.naming import vhdl_identifier
 from digitalify.exceptions import QONNXImportError, UnsupportedOperatorError
+from digitalify.fixedpoint import layernorm_params, softmax_params
+from digitalify.frontend import attention as _attention
 from digitalify.ir.dag import insert_fifos
 from digitalify.ir.graph import IRGraph
 from digitalify.ir.node import IRNode
@@ -98,6 +107,9 @@ _SPATIAL_OPS = {"Conv", "ConvTranspose", "MaxPool", "AveragePool", "GlobalAverag
 
 # Recurrent layers: their input is a sequence (T, C).
 _RECURRENT_OPS = {"QuantLSTMCell"}
+
+# Ops that make a 2-D input (T, C) a sequence of T vectors.
+_SEQUENCE_OPS = _RECURRENT_OPS | {"MatMul", "LayerNormalization", "ReduceMean", _attention.OP_TYPE}
 
 # Unary elementwise ops (optionally with constant operands) a LUT can absorb.
 _ELEMENTWISE_OPS = {
@@ -488,9 +500,12 @@ class _Builder:
                     raise UnsupportedOperatorError("Gemm", node.name, "beta != 1 is not supported.")
                 bias_f = _dequantized(cf, cq)
 
+        out_hw = (1, 1)
         if x.pixels != 1:
-            raise UnsupportedOperatorError(node.op_type, node.name,
-                                           "MatMul / Gemm on an image: flatten it first.")
+            if x.layout != "tc":
+                raise UnsupportedOperatorError(node.op_type, node.name,
+                                               "MatMul / Gemm on an image: flatten it first.")
+            out_hw = tuple(int(d) for d in x.stream[:2])         # every time step of a sequence
         out_f, in_f = q_w.shape
         if in_f != x.channels:
             raise QONNXImportError(
@@ -503,7 +518,7 @@ class _Builder:
             raise QONNXImportError(
                 f"Node '{node.name}': weight scales must be per-tensor or per output channel."
             )
-        return self._linear_tail(node, x, q_w, s_w_out, bias_f, (1, 1), node.output[0])
+        return self._linear_tail(node, x, q_w, s_w_out, bias_f, out_hw, node.output[0])
 
     def conv(self, node, x: _Tensor) -> _Tensor:
         mw = self.mw
@@ -883,6 +898,108 @@ class _Builder:
             "code_dtype": IntType.for_range(acc.qmin, acc.qmax), "acc_lo": acc.qmin, "gate_tables": tables,
         }
 
+    def transpose(self, node, x: _Tensor) -> _Tensor:
+        """A Transpose that keeps the element order (it only moves axes of
+        size 1, e.g. Brevitas' (1, T, C) → (T, 1, C)) is a reshape."""
+        shape = [int(d) for d in self.mw.get_tensor_shape(node.input[0])]
+        perm = _attr(node, "perm", None)
+        perm = list(perm) if perm is not None else list(range(len(shape)))[::-1]
+        moved = [a for a in perm if shape[a] > 1]
+        if moved != sorted(moved):
+            raise UnsupportedOperatorError("Transpose", node.name, "Only a Transpose that moves axes of size 1 "
+                                           "(no reordering of the data) is supported.")
+        return replace(x, name=node.output[0], onnx_shape=self.shape_of(node.output[0]))
+
+    def attention(self, node, x: _Tensor) -> _Tensor:
+        """Multi-head self-attention (see ``digitalify.frontend.attention``)."""
+        if x.layout != "tc":
+            raise UnsupportedOperatorError(node.op_type, node.name, "Attention needs a sequence (T, C).")
+        heads, dh = int(_attr(node, "heads", 1)), int(_attr(node, "head_dim", 1))
+        idx = {k: np.asarray(_attr(node, f"{k}_index", []), dtype=np.int64) for k in "qkv"}
+        out_index = np.asarray(_attr(node, "out_index", []), dtype=np.int64)
+        _, t_len, _ = x.stream
+        scale = {}
+        for k in "qkv":
+            v = x.scale[idx[k]]
+            if np.any(v != v[0]):
+                raise QONNXImportError(f"Node '{node.name}': {k.upper()} must have a per-tensor scale.")
+            scale[k] = to_fraction(float(v[0]))
+        qp = _quant_params(self.mw, node)                 # inputs 1..3: the softmax quantiser
+        qp = replace(qp, signed=bool(_attr(node, "p_signed", 0)), narrow=bool(_attr(node, "p_narrow", 0)),
+                     rounding=str(_attr(node, "p_rounding_mode", "ROUND")))
+        if np.size(qp.scale) != 1:
+            raise QONNXImportError(f"Node '{node.name}': the softmax quantiser must be per tensor.")
+        p_scale = to_fraction(float(qp.scale.reshape(-1)[0]))
+        prods = [x.lo * x.lo, x.lo * x.hi, x.hi * x.hi]
+        s_lo, s_hi = dh * min(prods), dh * max(prods)
+        p_min, p_max = max(qp.qmin, 0), qp.qmax
+        attrs = softmax_params(scale["q"] * scale["k"], s_hi - s_lo, t_len, p_scale)
+        # Σ_j codes <= 1/p_scale + T (each code exceeds its real value by < 1)
+        p_sum = min(t_len * p_max, int(1 / p_scale) + t_len + 1)
+        lo, hi = p_sum * min(x.lo, 0), p_sum * max(x.hi, 0)
+        out_dtype = IntType.for_range(lo, hi)
+        attrs.update({
+            "heads": heads, "head_dim": dh, "tokens": t_len,
+            "q_index": idx["q"], "k_index": idx["k"], "v_index": idx["v"], "out_index": out_index,
+            "score_dtype": IntType.for_range(s_lo, s_hi),
+            "p_min": p_min, "p_max": p_max, "p_dtype": IntType.for_range(p_min, p_max),
+            "p_rounding": normalize_rounding(qp.rounding),
+        })
+        d = heads * dh
+        src = self.add("attention", x, (1, t_len, d), out_dtype, attrs, node.name)
+        out_scale = np.full(d, float(p_scale * scale["v"]), dtype=np.float64)
+        return _Tensor(node.output[0], self.shape_of(node.output[0]), (1, t_len, d), True, out_dtype,
+                       lo, hi, out_scale, src, layout="tc")
+
+    def layernorm(self, node, x: _Tensor) -> _Tensor:
+        """LayerNormalization over the channels, followed by a Quant."""
+        mw = self.mw
+        rank = len(mw.get_tensor_shape(node.input[0]))
+        if int(_attr(node, "axis", -1)) not in (-1, rank - 1):
+            raise UnsupportedOperatorError(node.op_type, node.name, "Only normalisation over the last axis "
+                                           "is supported.")
+        if x.layout != "tc" and x.pixels != 1:
+            raise UnsupportedOperatorError(node.op_type, node.name, "LayerNormalization of an image is not "
+                                           "mapped (only of a sequence (T, C) or of a vector).")
+        nxt = _single_consumer(mw, node.output[0])
+        if nxt is None or nxt.op_type != "Quant" or nxt.input[0] != node.output[0]:
+            raise UnsupportedOperatorError(node.op_type, node.name, "LayerNormalization must be followed by a "
+                                           "Quant node (e.g. a Brevitas QuantIdentity).")
+        n = x.channels
+        if x.perm is not None:
+            raise UnsupportedOperatorError(node.op_type, node.name, "LayerNormalization of a flattened image.")
+        consts = []
+        for k, default in ((1, 1.0), (2, 0.0)):
+            v = _constant(mw, node.input[k])[0] if len(node.input) > k and node.input[k] else np.float32(default)
+            if v is None:
+                raise UnsupportedOperatorError(node.op_type, node.name, "Scale and bias must be constants.")
+            consts.append(_per_channel(np.asarray(v, dtype=np.float32), n, f"LayerNormalization '{node.name}'"))
+        gamma, beta = consts
+        qp = _quant_params(mw, nxt)
+        s_y = _per_channel(qp.scale, n, f"Scale of Quant node '{nxt.name}'")
+        eps = to_fraction(float(np.float32(_attr(node, "epsilon", 1e-5))))
+        s_x = to_fraction(x.uniform_scale(f"Node '{node.name}'"))
+        a = [to_fraction(float(gamma[i])) / to_fraction(float(s_y[i])) for i in range(n)]
+        b = [to_fraction(float(beta[i])) / to_fraction(float(s_y[i])) for i in range(n)]
+        attrs = layernorm_params(eps, s_x, n, x.lo, x.hi, a, b)
+        attrs.update({"rounding": normalize_rounding(qp.rounding), "q_min": qp.qmin, "q_max": qp.qmax})
+        src = self.add("layernorm", x, x.stream, qp.dtype, attrs, node.name)
+        return _Tensor(nxt.output[0], self.shape_of(nxt.output[0]), x.stream, x.spatial, qp.dtype,
+                       qp.qmin, qp.qmax, s_y.astype(np.float64), src, layout=x.layout)
+
+    def reduce_mean(self, node, x: _Tensor) -> _Tensor:
+        """ReduceMean over the time axis of a sequence → global_pool."""
+        rank = len(self.mw.get_tensor_shape(node.input[0]))
+        axes = _attr(node, "axes", None)
+        if axes is None and len(node.input) > 1 and node.input[1]:
+            axes = [int(v) for v in np.asarray(self.mw.get_initializer(node.input[1])).reshape(-1)]
+        axes = sorted(int(a) % rank for a in (axes or []))
+        if x.layout != "tc" or axes != [rank - 2]:
+            raise UnsupportedOperatorError(node.op_type, node.name, "Only the mean over the time axis of a "
+                                           "sequence (T, C) is mapped.")
+        y = self.global_pool(node, x)
+        return replace(y, spatial=False, layout="")
+
     def gather(self, node, x: _Tensor) -> _Tensor:
         """Gather of one time step of a sequence (e.g. the last one) → ``crop``."""
         if x.layout != "tc":
@@ -1047,7 +1164,7 @@ class _Builder:
                     "rounding": requant["rounding"],
                 }, node.name)
                 return _Tensor(cur, self.shape_of(cur), (*out_hw, out_f), x.spatial or out_hw != (1, 1),
-                               out_dtype, lo, hi, out_scale, src)
+                               out_dtype, lo, hi, out_scale, src, layout=x.layout)
         else:
             out_dtype = IntType.for_range(lo, hi)
             out_scale = np.array([float(u) for u in acc_unit])
@@ -1065,7 +1182,7 @@ class _Builder:
             "requant": requant,
         }, node.name)
         return _Tensor(cur, self.shape_of(cur), out_stream, x.spatial or out_hw != (1, 1),
-                       out_dtype, lo, hi, out_scale, src)
+                       out_dtype, lo, hi, out_scale, src, layout=x.layout)
 
     @staticmethod
     def _input_unit(node, x: _Tensor, q_w):
@@ -1346,7 +1463,15 @@ class _Builder:
                 shifts = []
                 for ch in range(c):
                     ratios = [scales[k][ch] / s_y[ch] for k in range(len(xs))]
-                    _, n_, _ = requant_multiplier(max(ratios), self.max_mult_bits)
+                    # factors m_k ≈ r_k·2^n: the sum is off by at most Σ|q_k| / 2^(n+1)
+                    # output LSBs.  Aim at 2^-40, as far as the accumulator allows (an
+                    # input with a wide integer range, e.g. a raw accumulator, needs
+                    # many fractional bits).
+                    mags = [max(abs(x.lo), abs(x.hi), 1) for x in xs]
+                    n_ = sum(mags).bit_length() + 40
+                    while n_ > 0 and sum(max(1, round(r * (1 << n_))) * m
+                                         for r, m in zip(ratios, mags)) >= 1 << (_MAX_ACC_BITS - 2):
+                        n_ -= 1
                     shifts.append(n_)
                     for k, r in enumerate(ratios):
                         mult[k, ch] = max(1, round(r * (1 << n_)))
@@ -1564,15 +1689,17 @@ def _clamped(thresholds, lo: int, hi: int) -> list[int]:
     return [min(max(int(v), lo), hi + 1) for v in thresholds]
 
 
-def _feeds_recurrent(mw, tensor: str) -> bool:
-    """True if *tensor* reaches a recurrent layer through elementwise ops."""
+def _feeds_sequence(mw, tensor: str) -> bool:
+    """True if *tensor* reaches a layer that reads a sequence (T, C): a
+    recurrent layer, a MatMul, attention, LayerNormalization, a mean over
+    time, through elementwise ops and Transposes."""
     todo, seen = [tensor], set()
     while todo:
         t = todo.pop()
         for n in mw.find_consumers(t) or []:
-            if n.op_type in _RECURRENT_OPS:
+            if n.op_type in _SEQUENCE_OPS:
                 return True
-            if n.op_type in _ELEMENTWISE_OPS and n.name not in seen:
+            if (n.op_type in _ELEMENTWISE_OPS or n.op_type == "Transpose") and n.name not in seen:
                 seen.add(n.name)
                 todo.extend(n.output[:1])
     return False
@@ -1615,7 +1742,7 @@ def _network_input(mw) -> _Tensor:
     first = _single_consumer(mw, in_name)
 
     def make(name, dtype, lo, hi, scale):
-        if len(shape) == 2 and _feeds_recurrent(mw, name):          # a sequence (T, C)
+        if len(shape) == 2 and _feeds_sequence(mw, name):          # a sequence (T, C)
             stream = (1, int(shape[0]), int(shape[1]))
             return _Tensor(name, shape, stream, True, dtype, lo, hi,
                            np.full(stream[2], scale, dtype=np.float64), "__input__", layout="tc")
@@ -1703,6 +1830,7 @@ def from_qonnx(
         For quantisation schemes that cannot be expressed in integer hardware.
     """
     mw = load_qonnx(model)
+    _attention.rewrite_attention(mw)
     out_name = mw.graph.output[0].name
     in_name = mw.graph.input[0].name
     x = _network_input(mw)
@@ -1759,6 +1887,14 @@ def from_qonnx(
             y = b.lstm(node, xs[0])
         elif op == "Gather":
             y = b.gather(node, xs[0])
+        elif op == "Transpose":
+            y = b.transpose(node, xs[0])
+        elif op == _attention.OP_TYPE:
+            y = b.attention(node, xs[0])
+        elif op == "LayerNormalization":
+            y = b.layernorm(node, xs[0])
+        elif op == "ReduceMean":
+            y = b.reduce_mean(node, xs[0])
         elif op in ("MaxPool", "AveragePool"):
             y = b.pool(node, xs[0])
         elif op in ("GlobalAveragePool", "GlobalMaxPool"):

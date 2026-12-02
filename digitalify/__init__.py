@@ -113,6 +113,22 @@ def convert(model, output_dir: str | None = None, name: str | None = None,
     return files
 
 
+def _timeout(ir, plan, folding, n_vectors, inputs) -> int:
+    """Testbench timeout: the beats at a generous rate plus every inference
+    at the slowest stage's clocks (fully folded where the folding is not
+    known), so that slow stages (attention, layer norm, folded linears)
+    finish."""
+    from digitalify.planner import FOLDABLE, _stage_clocks
+    n = len(inputs) if inputs is not None else n_vectors
+    worst = 1
+    for node in ir.nodes:
+        fold = None
+        if node.op_type in FOLDABLE:
+            fold = plan.fold_of(node.name) if plan is not None and node.name in plan.nodes else                 ((1, 1) if folding is not None else None)
+        worst = max(worst, _stage_clocks(node, fold))
+    return 200 * n * (ir.in_pixels + ir.out_pixels) + 100_000 + 3 * (n + 2) * worst
+
+
 def simulate(
     model,
     n_vectors: int = 16,
@@ -160,7 +176,8 @@ def simulate(
     ir = _import(model, name, plan)
     vhdl_files = VHDLGenerator(pipeline, folding, device, plan, memory).generate(ir)
     tb_filename, tb_source = generate_testbench(ir, n_vectors=n_vectors, seed=seed,
-                                                backpressure=backpressure, inputs=inputs)
+                                                backpressure=backpressure, inputs=inputs,
+                                                timeout_cycles=_timeout(ir, plan, folding, n_vectors, inputs))
 
     return run_ghdl(
         vhdl_files=vhdl_files,

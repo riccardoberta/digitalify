@@ -207,7 +207,18 @@ def make_cnn(
       (False), ``quant`` (``{quantiser: (scale, bits, signed)}`` overriding
       the defaults: 8 bits, sigmoids at 1/255, the rest powers of two).
     * ``last``: Gather of the last time step of a sequence.
-    * ``linear``: ``out``, ``bias``, ``relu``, ``bits`` - on a flat tensor.
+    * ``attention``: Brevitas-style multi-head self-attention on a sequence
+      ``(T, D)`` (batch first): ``heads`` (2), QKV projection (MatMul + Add),
+      Slice / Reshape / Transpose into heads, Q divided by sqrt(D / heads),
+      Quant of Q, K, V (``qkv_scale``, 2^-5, 8 bits), Softmax, Quant at 1/255
+      (8 bits unsigned), the weighted sum of V, Quant (``out_scale``, 2^-5)
+      and the output projection (no Quant, like Brevitas' default; ``bits``
+      adds one).  The input must come out of a Quant.
+    * ``layernorm``: LayerNormalization over the last axis (``eps`` 1e-5,
+      random gamma / beta) followed by a Quant (``bits``, ``scale`` 2^-5).
+    * ``mean_tokens``: ReduceMean over the time axis of a sequence.
+    * ``linear``: ``out``, ``bias``, ``relu``, ``bits`` - on a flat tensor,
+      or on every time step of a sequence ``(T, C)``.
     * ``maxpool`` / ``avgpool``: ``kernel`` (2), ``stride`` (= kernel), ``pad`` (0).
     * ``gap``: GlobalAveragePool.
     * ``flatten``: Flatten (axis 1).
@@ -246,6 +257,7 @@ def make_cnn(
                       const(f"{out}_b", float(bits))],
             [out], domain=QONNX_DOMAIN, name=f"Quant_{out}",
             signed=int(signed), narrow=int(narrow), rounding_mode="ROUND"))
+        act_scale[out] = np.float32(scale)
         return out
 
     def lstm(spec, x, shape):
@@ -290,7 +302,57 @@ def make_cnn(
         act_scale[y] = np.float32(q_specs["output"][0])
         return y, [t_len, hid]
 
-    act_scale = {}
+    act_scale = {}           # scale of every Quant output
+    opset = [13]
+
+    def int_const(value):
+        name = uid("i")
+        inits.append(numpy_helper.from_array(np.asarray(value, dtype=np.int64), name))
+        return name
+
+    def node(op, ins, prefix, **attrs):
+        y = uid(prefix)
+        nodes.append(helper.make_node(op, ins, [y], name=f"{op}_{y}", **attrs))
+        return y
+
+    def attention(spec, x, shape):
+        """Multi-head self-attention as Brevitas exports it (batch first)."""
+        t_len, d = shape
+        heads = spec.get("heads", 2)
+        dh = d // heads
+        if dh * heads != d:
+            raise ValueError("attention: the width must be a multiple of the heads")
+        if x not in act_scale:
+            raise ValueError("attention: the input must be the output of a Quant")
+        s_in = act_scale[x]
+        s_qkv = np.float32(spec.get("qkv_scale", 2.0 ** -5))
+        s_w = pow2(5, 7)
+        w = rng.integers(-(2 ** (weight_bits - 1)) + 1, 2 ** (weight_bits - 1), size=(d, 3 * d)) * s_w
+        z = node("MatMul", [x, quant(const(uid("W"), w), s_w, weight_bits, True, narrow=True)], "mm")
+        z = node("Add", [z, const(uid("b"), rng.integers(-256, 256, size=3 * d) * s_w * s_in)], "add")
+        parts = []
+        for k, perm in enumerate(((0, 2, 1, 3), (0, 2, 3, 1), (0, 2, 1, 3))):     # q, k^T, v
+            y = node("Slice", [z, int_const([k * d]), int_const([(k + 1) * d]), int_const([-1])], "slice")
+            y = node("Reshape", [y, int_const([1, t_len, heads, dh])], "reshape")
+            y = node("Transpose", [y], "tr", perm=list(perm))
+            if k == 0:
+                y = node("Div", [y, const(uid("sqrt"), np.float32(np.sqrt(dh)))], "div")
+            parts.append(quant(y, s_qkv, 8, True))
+        sc = node("MatMul", parts[:2], "scores")
+        p = node("Softmax", [sc], "softmax", axis=-1)
+        p = quant(p, np.float32(1 / 255), 8, False)
+        o = node("MatMul", [p, parts[2]], "ctx")
+        o = node("Transpose", [o], "tr", perm=[0, 2, 1, 3])
+        o = node("Reshape", [o, int_const([1, t_len, d])], "reshape")
+        s_o = np.float32(spec.get("out_scale", 2.0 ** -5))
+        o = quant(o, s_o, 8, True)
+        s_w = pow2(5, 7)
+        w = rng.integers(-(2 ** (weight_bits - 1)) + 1, 2 ** (weight_bits - 1), size=(d, d)) * s_w
+        y = node("MatMul", [o, quant(const(uid("W"), w), s_w, weight_bits, True, narrow=True)], "mm")
+        y = node("Add", [y, const(uid("b"), rng.integers(-256, 256, size=d) * s_w * s_o)], "add")
+        if spec.get("bits") is not None:
+            y = quant(y, pow2(2, 4), spec["bits"], True)
+        return y, shape
 
     def apply(spec, x, shape, out_name=None):
         """Append one layer; returns the new tensor name and shape."""
@@ -352,6 +414,18 @@ def make_cnn(
                 x = y
         elif kind == "lstm":
             return lstm(spec, x, shape)
+        elif kind == "attention":
+            return attention(spec, x, shape)
+        elif kind == "layernorm":
+            opset[0] = max(opset[0], 17)
+            d = shape[-1]
+            y = node("LayerNormalization", [x, const(uid("gamma"), rng.uniform(0.5, 1.5, d)),
+                                            const(uid("beta"), rng.uniform(-0.5, 0.5, d))],
+                     "ln", axis=-1, epsilon=float(spec.get("eps", 1e-5)))
+            return quant(y, np.float32(spec.get("scale", 2.0 ** -5)), spec.get("bits", act_bits), True,
+                         out=out_name), shape
+        elif kind == "mean_tokens":
+            return node("ReduceMean", [x], "mean", axes=[1], keepdims=0), shape[1:]
         elif kind == "last":
             y = uid("gather")
             idx = uid("idx")
@@ -378,7 +452,7 @@ def make_cnn(
             nodes.append(helper.make_node("Reshape", [x, sh], [y], name=f"Reshape_{y}"))
             return y, new
         elif kind == "linear":
-            fin = int(np.prod(shape))
+            fin = shape[-1] if len(shape) == 2 else int(np.prod(shape))      # per time step on a sequence
             fout = spec["out"]
             s_w = pow2(3, 6)
             w = rng.integers(-(2 ** (weight_bits - 1)) + 1, 2 ** (weight_bits - 1), size=(fin, fout)) * s_w
@@ -392,7 +466,7 @@ def make_cnn(
                     "Add", [x, const(uid("b"), rng.integers(-32, 32, size=fout) * s_w * 2.0 ** -3)],
                     [y], name=f"Add_{y}"))
                 x = y
-            shape = [fout]
+            shape = shape[:-1] + [fout] if len(shape) == 2 else [fout]
         elif kind in ("maxpool", "avgpool"):
             nd = len(shape) - 1
             k = spec.get("kernel", 2)
@@ -489,7 +563,7 @@ def make_cnn(
     )
     model = helper.make_model(
         graph,
-        opset_imports=[helper.make_opsetid("", 13), helper.make_opsetid(QONNX_DOMAIN, 1)],
+        opset_imports=[helper.make_opsetid("", opset[0]), helper.make_opsetid(QONNX_DOMAIN, 1)],
         producer_name="digitalify.testing.qonnx_builder",
     )
     model.ir_version = 8

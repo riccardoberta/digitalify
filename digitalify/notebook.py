@@ -257,6 +257,13 @@ class PlanEditor:
                         else "smooths bursts for a folded stage; 0 = no FIFO")
                 row = [label, w.HTML(f"FIFO before <code>{before}</code>", layout=w.Layout(width="260px")),
                        ws["depth"], w.HTML(f"<small>{hint}</small>")]
+            elif knobs["op"] in ("attention", "layernorm"):
+                from digitalify.planner import _stage_clocks
+                what = (f"{node.attrs['heads']}-head attention over {node.attrs['tokens']} steps"
+                        if knobs["op"] == "attention" else f"layer norm of {node.out_features} values")
+                row = [label, w.HTML(what, layout=w.Layout(width="260px")),
+                       w.HTML(f"<small>fixed schedule: {_stage_clocks(node):,} clocks per inference "
+                              "(no knobs)</small>")]
             else:
                 ws["pool"] = w.Checkbox(value="pool" in p.stages, description="pool register",
                                         indent=False)
@@ -284,7 +291,7 @@ class PlanEditor:
             knobs["fold"] = list(ws["fold"].value)
         elif knobs["op"] == "fifo":
             knobs["depth"] = int(ws["depth"].value)
-        else:
+        elif knobs["op"] == "pool":
             knobs["pipeline"] = ["pool"] if ws["pool"].value else []
         return knobs
 

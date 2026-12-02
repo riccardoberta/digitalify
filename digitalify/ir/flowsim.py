@@ -30,6 +30,9 @@ from digitalify.ir.graph import IRGraph
 #: one, and emit the others on their own (border, replayed rows, pixels).
 _EMITTERS = ("pad", "upsample", "unflatten")
 _JOINS = ("add", "concat")
+#: Stages with a fixed schedule: they load beats while idle, then compute
+#: (their handler's ``schedule``).
+_BLOCKS = ("attention", "layernorm")
 
 
 @dataclass
@@ -53,7 +56,7 @@ class FlowResult:
 class _Stage:
     __slots__ = ("name", "kind", "srcs", "lat", "pipe", "main_v", "skid_v", "pos", "n_pos", "takes",
                  "emits", "busy", "left", "items", "count", "depth", "ov", "readers", "done", "links",
-                 "ready", "took", "out_ok")
+                 "ready", "took", "out_ok", "offsets", "last_offset", "banks", "n_full")
 
 
 def simulate_flow(ir: IRGraph, handler_of, depths: dict[str, int], n_frames: int = 4,
@@ -98,6 +101,12 @@ def simulate_flow(ir: IRGraph, handler_of, depths: dict[str, int], n_frames: int
             seen = np.maximum.accumulate(np.concatenate([[-1], need]))[:-1]
             s.takes = (need > seen).tolist()
             s.n_pos = len(need)
+        elif op in _BLOCKS:
+            s.kind = "block"                         # loads beats while idle, then runs a fixed schedule
+            s.n_pos, offs, s.banks = h.schedule(node)
+            s.offsets = set(offs)
+            s.last_offset = max(offs)
+            s.n_full = 0
         elif op == "lstm":
             s.kind = "folded"                        # one step per loop through the gate unit
             s.items = h.step_clocks(node)
@@ -138,7 +147,10 @@ def simulate_flow(ir: IRGraph, handler_of, depths: dict[str, int], n_frames: int
     last = by_name[resolve(ir.nodes[-1].name)]
     out_per = ir.out_pixels
     in_total = ir.in_pixels * n_frames
-    max_clocks = max_clocks or 50 * (in_total + ir.out_pixels * n_frames) + 100_000
+    if not max_clocks:
+        from digitalify.planner import _stage_clocks
+        slowest = max(_stage_clocks(n, handler_of(n).folding) for n in ir.nodes)
+        max_clocks = 50 * (in_total + ir.out_pixels * n_frames) + 100_000 + 3 * (n_frames + 2) * slowest
     in_readers = [(s, k) for s in stages for k, (src, _) in enumerate(s.links) if src is None]
     fifos = [s for s in stages if s.kind == "fifo"]
     cores = [s for s in stages if s.kind != "fifo"]
@@ -170,6 +182,8 @@ def simulate_flow(ir: IRGraph, handler_of, depths: dict[str, int], n_frames: int
                 s.ready[0] = ce and s.takes[s.pos]
             elif kind == "folded":
                 s.ready[0] = ce and (not s.busy or s.left == 1)
+            elif kind == "block":
+                s.ready[0] = ce and (s.n_full < 2 if s.banks == 2 else not s.busy)
             else:                                            # join
                 vs = [offered(link) for link in s.links]
                 for k in range(len(vs)):
@@ -236,6 +250,32 @@ def simulate_flow(ir: IRGraph, handler_of, depths: dict[str, int], n_frames: int
                         s.busy = False
                 if s.took[0]:
                     s.busy, s.left = True, s.items
+            elif kind == "block" and s.banks == 2:
+                # the computation reads the registered state: a bank filled on this
+                # clock starts next clock, a bank freed on this clock loads next clock
+                if s.busy:
+                    s.left += 1
+                    new = s.left in s.offsets
+                    if s.left == s.last_offset:
+                        s.busy = False
+                        s.n_full -= 1
+                elif s.n_full > 0:
+                    s.busy, s.left = True, 0
+                if s.took[0]:
+                    s.pos += 1
+                    if s.pos == s.n_pos:
+                        s.pos = 0
+                        s.n_full += 1
+            elif kind == "block":
+                if s.busy:
+                    s.left += 1
+                    new = s.left in s.offsets
+                    if s.left == s.last_offset:
+                        s.busy = False
+                elif s.took[0]:
+                    s.pos += 1
+                    if s.pos == s.n_pos:
+                        s.pos, s.busy, s.left = 0, True, 0
             else:                                            # join
                 new = all(s.took)
             s.pipe.appendleft(new)

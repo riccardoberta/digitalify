@@ -182,6 +182,10 @@ def stage_features(node, plan=None, device=None, rules: Rules | None = None) -> 
         f["table_lut"] = f.get("table_lut", 0.0) + tables
         # per unit: rq(f·c), rq(i·g) and their saturating sum, rq(o·tanh(c)): adders, rounding, clipping
         f["cell_logic_bits"] = float(hid * (2 * (gb + cb) + 2 * cb + (gb + tb) + yb))
+    elif op == "attention":
+        f.update(_attention_features(node, handler, dev, rules))
+    elif op == "layernorm":
+        f.update(_layernorm_features(node, handler, dev, rules))
     elif op == "swg":
         kh, kw = node.attrs["kernel"]
         dh, dw = node.attrs.get("dilation", (1, 1))
@@ -227,6 +231,13 @@ def stage_features(node, plan=None, device=None, rules: Rules | None = None) -> 
         f["table_lut"] = float(node.in_features * lut_rom(2 ** xb, yb))
     elif op in ("relu", "requant"):
         f["elem_bits"] = float(node.in_features * xb)
+        if op == "requant":
+            # a dense constant factor (3 or more CSD digits, e.g. the 1/255 of a
+            # softmax scale) on a wide input: Vivado uses a DSP block per channel
+            mults = [int(m) for m in node.attrs["multiplier"]]
+            mb = max(m.bit_length() for m in mults) + 1
+            if max(csd_digits(m) for m in mults) >= 3 and _is_dsp(xb + 1, mb, rules):
+                f["dsps"] = float(node.in_features * _dsp_blocks(xb + 1, mb, dev))
     elif op == "add":
         f.update(_add_features(node))
     elif op == "concat":
@@ -244,6 +255,62 @@ def stage_features(node, plan=None, device=None, rules: Rules | None = None) -> 
         else:
             f["fifo_lut"] = fifo_lutram(depth, out_bits)
     return f
+
+
+def _products(prods, dev: Device, rules: Rules) -> tuple[float, float]:
+    """(DSP blocks, bits of LUT multipliers) of variable a x b products,
+    given as (a, b, count)."""
+    dsps = sum(n * _dsp_blocks(a, b, dev) for a, b, n in prods if _is_dsp(a, b, rules))
+    luts = sum(n * a * b for a, b, n in prods if not _is_dsp(a, b, rules))
+    return float(dsps), float(luts)
+
+
+def _attention_features(node, handler, dev: Device, rules: Rules) -> dict[str, float]:
+    """The attention stage: two banks of Q, K, V beats, a row of scores and
+    of exponentials, the exp tables, dh products for Q·K and for P·V, the
+    exp and probability products, the divider."""
+    from digitalify.operators.transformer import _bits
+    a = node.attrs
+    t_len, dh = int(a["tokens"]), int(a["head_dim"])
+    zb = node.input_dtype.bits + 1
+    ew = int(a["exp_frac"]) + 1
+    qb = handler._quotient_bits(a)
+    sw = ew + _bits(t_len)
+    sb = a["score_dtype"].bits
+    pb = _bits(a["p_max"]) + 2
+    acc_b = node.output_dtype.bits + 1
+    d_out = int(a["heads"]) * dh
+    dsps, mul = _products([(zb, zb, dh), (pb, zb, dh), (ew, ew, len(a["exp_tables"]) > 1), (ew, qb, 1)],
+                          dev, rules)
+    return {
+        "dsps": dsps,
+        "att_mem_bits": float(2 * t_len * node.in_features * (zb - 1)),
+        "att_row_bits": float(t_len * (sb + ew)),
+        "table_lut": float(sum(lut_rom(len(tab), ew) for tab in a["exp_tables"])),
+        "att_mul_bits": mul,
+        "att_reg_bits": float((d_out + dh) * acc_b + sb + 2 * ew + 2 * sw + qb + ew + qb),
+        "att_logic_bits": float(2 * sw + ew + qb + _bits(a["score_dtype"].max - a["score_dtype"].min)
+                                + dh * acc_b),
+    }
+
+
+def _layernorm_features(node, handler, dev: Device, rules: Rules) -> dict[str, float]:
+    """The layernorm stage: the beat, Σx and Σx², the radicand, the
+    square-root and division registers, the gain / offset ROM, four
+    products (x², (Σx)², u·r, A·z)."""
+    w = handler._widths(node)
+    n = w["n"]
+    xb = node.input_dtype.bits + 1
+    dsps, mul = _products([(xb, xb, 1), (w["sx_b"], w["sx_b"], 1), (w["u_b"], w["qb"] + 1, 1),
+                           (w["a_b"], w["z_b"], 1)], dev, rules)
+    return {
+        "dsps": dsps,
+        "ln_mul_bits": mul,
+        "ln_reg_bits": float(n * xb + w["sx_b"] + w["sq_b"] + 2 * w["root_b"] + 2 * (w["root_b"] + 2)
+                             + w["qb"] + w["z_b"] + node.out_features * node.output_dtype.bits),
+        "ln_logic_bits": float(2 * (w["root_b"] + 2) + w["qb"] + w["a_b"] + w["z_b"] + n * xb),
+        "table_lut": float(lut_rom(n, w["a_b"] + w["b_b"])),
+    }
 
 
 def _add_features(node) -> dict[str, float]:

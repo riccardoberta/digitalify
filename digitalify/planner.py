@@ -56,11 +56,14 @@ PLAN_VERSION = 1
 
 #: Knobs per stage type, and the pipeline stages each type accepts.
 KNOBS = {"linear": ("fold", "pipeline", "thresholds", "memory"), "lstm": ("fold",), "pool": ("pipeline",),
-         "fifo": ("depth",)}
+         "fifo": ("depth",), "attention": (), "layernorm": ()}      # the last two: shown, no knobs
 #: Stages with a weight matrix folded as (PE, SIMD).
 FOLDABLE = ("linear", "lstm")
+#: Stages with a fixed schedule of their own (no knob): their rate bounds the network's.
+SCHEDULED = ("attention", "layernorm")
 MEMORIES = ("lut", "bram")
-STAGES_OF = {"linear": ("products", "tree", "acc", "mult", "round"), "lstm": (), "pool": ("pool",), "fifo": ()}
+STAGES_OF = {"linear": ("products", "tree", "acc", "mult", "round"), "lstm": (), "pool": ("pool",), "fifo": (),
+             "attention": (), "layernorm": ()}
 
 #: Beats added to every suggested FIFO depth that is not 0 (cycle-level
 #: effects the beat models leave out).
@@ -131,12 +134,14 @@ class Plan:
         divide the layer.  Returns ``self``."""
         planned = {n.name: n for n in ir.nodes if n.op_type in KNOBS}
         missing = [n for n in planned if n not in self.nodes]
-        if missing and all(planned[n].op_type == "fifo" for n in missing):
-            # a plan saved before the network had these FIFOs: suggested depths
+        if missing and all(planned[n].op_type == "fifo" or not KNOBS[planned[n].op_type] for n in missing):
+            # a plan saved before the network had these FIFOs (suggested depths) or
+            # before stages without knobs were listed
             suggested = suggest_fifo_depths(ir, _handler_of(self))
             for n in planned:
                 if n in missing:
-                    self.nodes[n] = {"op": "fifo", "depth": int(suggested.get(n, 0))}
+                    self.nodes[n] = ({"op": "fifo", "depth": int(suggested.get(n, 0))} if planned[n].op_type == "fifo"
+                                     else {"op": planned[n].op_type})      # a stage without knobs
             self.nodes = {n: self.nodes[n] for n in planned if n in self.nodes} | \
                          {n: k for n, k in self.nodes.items() if n not in planned}
         stale = sorted(set(self.nodes) ^ set(planned))
@@ -345,7 +350,7 @@ def make_plan(model, device=None, fps: float | None = None, clock_mhz: float | N
             knobs["fold"] = [int(d) for d in node.attrs["weight"].shape]
         elif node.op_type == "fifo":
             knobs["depth"] = int(node.attrs.get("lag", 0))      # sized after folding
-        else:
+        elif node.op_type == "pool":
             knobs["pipeline"] = ["pool"] if node.attrs["window"] >= 3 else []
         for k, v in fixed.get(node.name, {}).items():
             if k not in KNOBS[node.op_type]:
@@ -454,6 +459,12 @@ def _stage_clocks(node, fold=None) -> int:
     ``(out/PE)·(in/SIMD)`` clocks per beat for a folded linear stage, one
     time step per loop through the gate unit for an LSTM."""
     beats = max(node.in_pixels, node.out_pixels)
+    if node.op_type == "attention":
+        from digitalify.operators.transformer import AttentionOperator
+        return int(AttentionOperator().inference_clocks(node))
+    if node.op_type == "layernorm":
+        from digitalify.operators.transformer import LayerNormOperator
+        return int(beats * LayerNormOperator().beat_clocks(node))
     if node.op_type == "lstm":
         from digitalify.operators.recurrent import LSTMOperator
         return int(beats * LSTMOperator(None, tuple(fold) if fold is not None else None).step_clocks(node))
@@ -610,7 +621,7 @@ def suggest_fifo_depths(ir: IRGraph, handler_of) -> dict:
     per_beat = max(1.0, clocks / ir.in_pixels)
     depths = fifo_depths(ir, lambda n: handler_of(n).node_latency(n) + 1, per_beat)
     service = {n.name: _stage_clocks(n, handler_of(n).folding) / max(n.in_pixels, n.out_pixels)
-               for n in ir.nodes if n.op_type in FOLDABLE}
+               for n in ir.nodes if n.op_type in FOLDABLE + SCHEDULED}
     sched = schedule(ir, service, float(clocks))
     depths.update(smoothing_depths(ir, service, float(clocks), sched[0]))
     for name, d in scheduled_depths(ir, service, float(clocks), sched).items():

@@ -2,7 +2,7 @@
 
 Digitalify turns a quantised neural network in **QONNX** format into synthesisable, **bit-exact**, streaming VHDL-2008.
 
-The model can come from Brevitas (`export_qonnx`), from QKeras (through `qonnx.converters`) or be built by hand. The output is plain VHDL with no vendor primitives, ready for Vivado, Quartus or any other synthesis flow. Digitalify supports MLPs, 1-D and 2-D convolutional networks, residual and inception-like networks, temporal convolutional networks (TCN), convolutional autoencoders and U-Nets, LSTMs, and does not depend on any training framework.
+The model can come from Brevitas (`export_qonnx`), from QKeras (through `qonnx.converters`) or be built by hand. The output is plain VHDL with no vendor primitives, ready for Vivado, Quartus or any other synthesis flow. Digitalify supports MLPs, 1-D and 2-D convolutional networks, residual and inception-like networks, temporal convolutional networks (TCN), convolutional autoencoders and U-Nets, LSTMs, transformer encoders, and does not depend on any training framework.
 
 You give it a model, a device and an objective: a throughput, a resource budget, or both. Digitalify proposes the parallelism of every layer, estimates throughput, latency and resources, and lets you change any choice before generating the hardware. It is meant to be used from a Jupyter notebook.
 
@@ -128,6 +128,10 @@ Without a plan, `convert` and `simulate` take the knobs directly: `folding={"lin
 | `Slice` of the time / spatial axes with step 1 (a TCN's "chomp", the last time step) | `crop` |
 | `QuantLSTMCell` (Brevitas `QuantLSTM`: one node per layer, batch first, CIFG too) | `lstm` |
 | `Gather` of one time step of a sequence (e.g. the last one) | `crop` |
+| `MatMul` on a sequence `(T, C)` (a linear layer applied to every time step) | `linear`, one beat per time step |
+| Multi-head self-attention (Brevitas `QuantMultiheadAttention`: Q·K, `Softmax`, `Quant`, ·V around `Slice` / `Reshape` / `Transpose`) | `linear` (the QKV projection, Q, K and V quantised in it) `→ attention` |
+| `LayerNormalization` over the channels, then `Quant` | `layernorm` |
+| `ReduceMean` over the time axis of a sequence | `global_pool` |
 | … each followed by `[Add / Sub / Mul / Div by constants, BatchNormalization]… [Relu] [Quant]` | fused into the `linear` stage |
 | `MaxPool` (with padding) / `AveragePool` (no padding) | `[pad] → swg → pool` |
 | `GlobalAveragePool` | `global_pool` |
@@ -137,7 +141,7 @@ Without a plan, `convert` and `simulate` take the knobs directly: `folding={"lin
 | `Relu` | `relu` |
 | `[Relu] Quant` on a quantised tensor | `requant` |
 | Any chain of elementwise ops ending in `Quant` (`Sigmoid`, `Tanh`, `Clip`, `LeakyRelu`, `HardSigmoid`, `Elu`, `Mul`/`Add` by constants, …) | `lut`: a table computed by running the chain with qonnx (input range ≤ 4096 values) |
-| `Flatten`, `Reshape`, `Identity`, `Squeeze`, `Unsqueeze` on vectors | free |
+| `Flatten`, `Reshape`, `Identity`, `Squeeze`, `Unsqueeze` on vectors; a `Transpose` that only moves axes of size 1 | free |
 | A tensor read by several nodes (residual shortcut, inception branches) | broadcast to every branch |
 | `Add` of two tensors of the same shape, `[Relu] [Quant]` after it | `add` |
 | `Concat` on the channel axis | `concat` |
@@ -146,7 +150,7 @@ Weights can have any bit width and per-tensor or per-channel scales. Each activa
 
 Anything else is rejected at import time, before any VHDL is written:
 
-* `UnsupportedOperatorError`: unknown op, `Add` with broadcasting, `Concat` off the channel axis, a branch that does not reach the output, `Slice` of the channel axis or with a step, `Resize` other than nearest neighbour by integer factors, grouped or dilated `ConvTranspose`, bidirectional LSTMs or a used last cell state, bipolar 1-bit quantisation, ...
+* `UnsupportedOperatorError`: unknown op, `Add` with broadcasting, `Concat` off the channel axis, a branch that does not reach the output, `Slice` of the channel axis or with a step, `Resize` other than nearest neighbour by integer factors, grouped or dilated `ConvTranspose`, bidirectional LSTMs or a used last cell state, attention masks, cross-attention, an unquantised softmax or layer norm, bipolar 1-bit quantisation, ...
 * `QONNXImportError`: unquantised input or weights, non-zero zero-point, an `Add` of tensors with unrelated scales and no `Quant` after it.
 
 ### LSTMs
@@ -158,6 +162,27 @@ Brevitas exports a `QuantLSTM` layer as a `QuantLSTMCell` node, which qonnx cann
 * **Rate.** A step is a loop through the gate unit, so the stage takes one time step every few clocks (7 for `lstm_har` fully parallel), more when the gate unit is folded (72 with 2 × 38 multipliers). The plan's estimate counts them exactly.
 
 QONNX computes the LSTM in float32. Where float32 cannot hold a value exactly, it rounds by its own arithmetic, and the recurrence carries any difference from the exact hardware on. With Brevitas' defaults that never happens. It can happen when the cell state and the tanh outputs have different scales (a product lands within float32 rounding of half an LSB), or when the input and the hidden state have very different scales (the gate sums exceed 24 bits). The importer warns in both cases.
+
+### Transformers
+
+Brevitas exports `QuantMultiheadAttention` as plain ONNX: one projection to Q, K and V, then `Slice`, `Reshape`, `Transpose` into heads, Q divided by the square root of the head width, a `Quant` on Q, K and V, `Softmax` of Q·K, a `Quant` on the probabilities, the product with V and the heads merged back. The importer finds the subgraph around every `Softmax`. It runs the layout ops on a tensor of indices, which tells it which token and which feature every element of every head comes from, so it accepts any arrangement that is a per-token multi-head self-attention. The projection becomes a `linear` stage on every time step, with the division and the Q, K, V quantisers fused into its requantisation. The rest becomes one `attention` stage:
+
+* it stores the quantised Q, K, V of the T time steps of an inference in one of two banks, while the next inference loads into the other;
+* per query and per head, it computes the scores Q·K, the exponentials, their sum, a reciprocal, the quantised probabilities and their weighted sum of V;
+* it emits one beat per time step, the heads side by side. The `Quant` before the output projection follows as a `requant` stage.
+
+`LayerNormalization` followed by a `Quant` becomes a `layernorm` stage, per time step: sums, an integer square root and a division, one bit per clock, then the normalised values requantised one per clock.
+
+**Exactness.** Softmax and layer normalisation have no exact integer form, since exp and sqrt are irrational. Both stages compute the real-valued result in fixed point with guard bits. The importer sizes the guard bits so that the error stays below 2^-30 output LSB (`digitalify/fixedpoint.py` derives the bounds). The output code is then the correctly rounded one unless the real value lies within 2^-30 LSB of a rounding boundary: about two values in a billion. float32 is far coarser. Its softmax is uncertain by about 1e-5 LSB, and for a sequence of two equal scores it rounds 127.4999992 to 127.5 and then to 128. So `verify` checks models with `Softmax` or `LayerNormalization` against QONNX executed in float64 (`precision="auto"`). The tests compare both stages with 60-digit decimal arithmetic.
+
+**Rate.** Both stages run a fixed schedule, which the plan counts exactly:
+
+* attention: `T · (H · (3·T + K·T + Q + 1) + 1) + 1` clocks per inference, with `K` exp tables (2 or 3) and `Q` ≈ 40 quotient bits;
+* layer norm: `3·n + R + Q + 2` clocks per time step, with `R` and `Q` the bits of the square root and of the reciprocal.
+
+They have no knobs yet, so they set a ceiling on throughput: about 15,000 inferences/s at 200 MHz for `tf_har` (32 steps, 2 heads of 8).
+
+Brevitas leaves the output of `QuantMultiheadAttention` and of a `QuantLinear` unquantised, with scales unrelated to the input's. A residual sum then needs a `QuantIdentity` after the `Add`, as in a ResNet. `LayerNorm` needs a `QuantIdentity` after it too.
 
 ## Integer arithmetic
 
@@ -275,18 +300,18 @@ A FIFO deeper than 64 words with at least 9216 bits goes to block RAM, smaller o
 
 `digitalify.cost` estimates LUT, FF, DSP and BRAM per stage from structural quantities: shift-add terms of the constant products, multiplier lanes and weight-ROM bits of folded stages, registered bits, line buffers and FIFO words. LUTs and FFs are linear in these quantities. The coefficients are fitted on per-stage utilisation from Vivado syntheses of the benchmark networks. DSPs and BRAMs follow the mapping rules Vivado applies:
 
-* a variable product wider than 64 bits (width × width) uses DSP blocks; constant products never do;
+* a variable product wider than 64 bits (width × width) uses DSP blocks; constant products do not, except a `requant` stage's factor with three or more non-zero digits on a wide input (one block per channel);
 * a line buffer of at least 640 bits goes to block RAM;
 * a weight ROM in block RAM stores only its distinct varying bit columns: constant columns become logic and identical columns are shared, which matters for shallow ROMs and depthwise layers. Its depth is not split: it takes the cheapest RAMB18 or RAMB36 shape that holds it whole;
 * a weight ROM in LUTs stays in LUTs.
 
-The 7-series model is fitted on 66 syntheses on an Artix-7 XC7A200T (836 stages): fully parallel and folded plans at two or three throughputs per network, plans without pipeline registers, branching networks, weight ROMs in block RAM, a TCN with dilated windows, a convolutional autoencoder and a U-Net with upsamplings, and two LSTMs (one layer of 32 units, two stacked layers of 16). Each network is predicted by a model fitted without it:
+The 7-series model is fitted on 70 syntheses on an Artix-7 XC7A200T (896 stages): fully parallel and folded plans at two or three throughputs per network, plans without pipeline registers, branching networks, weight ROMs in block RAM, a TCN with dilated windows, a convolutional autoencoder and a U-Net with upsamplings, two LSTMs (one layer of 32 units, two stacked layers of 16) and two transformer encoders (2 heads over 32 steps, 4 heads over 16). Each network is predicted by a model fitted without it:
 
 | Resource | Median error | Worst |
 |---|---:|---:|
 | LUT | 6 % | 43 % (fully parallel MLPs) |
-| FF | 3.5 % | 79 % (an LSTM's widest gate unit; 24 % without it) |
-| DSP | exact | exact |
+| FF | 3.6 % | 82 % (an LSTM's widest gate unit; 24 % without it) |
+| DSP | exact | 8 % (the transformers' wide fixed-point products) |
 | BRAM | exact | exact |
 
 UltraScale(+) and Versal use the 7-series model until they have their own calibration, and the notebook says so. The LUT estimate tends to be a few percent low, so leave some margin when a plan nearly fills a device.
@@ -321,7 +346,8 @@ calibrate("benchmarks/calibration/xc7a200t.json")      # writes digitalify/cost_
 * `inception_tiny`: an inception-like CNN;
 * `tcn_har`: a TCN for activity recognition, residual blocks of causal convolutions with dilation 1, 2, 4 and 8;
 * `unet_tiny`: a two-level U-Net for segmentation, with concatenated skip connections and upsampling by a transposed convolution and by nearest resize;
-* `lstm_har`: activity recognition with a quantised LSTM of 32 hidden units over 128 time steps.
+* `lstm_har`: activity recognition with a quantised LSTM of 32 hidden units over 128 time steps;
+* `tf_har`: activity recognition with a transformer encoder block (per-step embedding, 2-head self-attention, LayerNorm, MLP) over 32 time steps, averaged over time.
 
 `run_benchmark` plans every case for a device and the case's throughput target. It verifies each plan against QONNX, simulates it in GHDL and, optionally, synthesises it with Vivado through [`vivado_api`](vivado_api/README.md). The report shows measured and estimated resources side by side. It can be saved as JSON in `benchmarks/results/` and compared with an earlier run.
 
@@ -343,7 +369,7 @@ report                                                              # table in a
 pytest tests          # GHDL tests are skipped if GHDL is not found
 ```
 
-The suite covers the rounding arithmetic, the importer's error handling, the planner, the resource model, the FIFO sizing and the model of the handshakes against GHDL. A matrix of MLPs, CNNs and branching networks runs through both `verify` (reference vs QONNX) and `simulate` (VHDL vs reference), with pipelining and folding. The MLPs vary in precision, widths, signedness, bias, scales and rounding modes. The CNNs cover padding, stride, dilation, pooling, BatchNorm, depthwise, 1-D and causal convolutions, slices, lookup-table activations, flatten, upsampling (nearest resize, transposed convolutions of every shape), a vector reshaped back into an image, image-shaped outputs, and LSTMs (one layer, stacked, CIFG, a whole sequence as output, gates by tables or by thresholds; with PyTorch and Brevitas installed, also against Brevitas itself).
+The suite covers the rounding arithmetic, the importer's error handling, the planner, the resource model, the FIFO sizing and the model of the handshakes against GHDL. A matrix of MLPs, CNNs and branching networks runs through both `verify` (reference vs QONNX) and `simulate` (VHDL vs reference), with pipelining and folding. The MLPs vary in precision, widths, signedness, bias, scales and rounding modes. The CNNs cover padding, stride, dilation, pooling, BatchNorm, depthwise, 1-D and causal convolutions, slices, lookup-table activations, flatten, upsampling (nearest resize, transposed convolutions of every shape), a vector reshaped back into an image, image-shaped outputs, and LSTMs (one layer, stacked, CIFG, a whole sequence as output, gates by tables or by thresholds; with PyTorch and Brevitas installed, also against Brevitas itself), and transformer encoders (one to four heads, stacked blocks, a sequence as output, Brevitas' `QuantMultiheadAttention`; softmax and layer norm against 60-digit decimal arithmetic).
 
 The generated testbench streams several test tensors back to back while throttling `in_valid` and `out_ready` pseudo-randomly. It compares every output beat in order, checks that a stalled output holds its valid and data, and fails on a timeout. It reports the cycle count (`GHDLResult.cycles`, `first_output`) and the mean interval between the first beats of successive output tensors (`GHDLResult.interval`); with `simulate(..., backpressure=False)` the interval measures full throughput, image outputs included.
 
@@ -368,12 +394,13 @@ digitalify/
 ├── calibration.py            # syntheses that calibrate the resource model
 ├── benchmark.py              # benchmark suite, run_benchmark(), BenchmarkReport
 ├── synthesis.py              # VivadoService: synthesis through vivado_api
-├── verify.py                 # integer model vs QONNX execution
+├── verify.py                 # integer model vs QONNX execution (float64 for softmax / layer norm)
+├── fixedpoint.py             # fixed-point softmax and layer norm, with their error bounds
 ├── quant.py                  # rounding modes, fixed-point requantisation
 ├── exceptions.py
 ├── ir/                       # IntType, IRNode, IRGraph; dag.py: beat dependencies, FIFO depths
 ├── frontend/                 # QONNX → IRGraph
-├── operators/                # VHDL of every stage: linear, window, merge, activations
+├── operators/                # VHDL of every stage: linear, window, merge, activations, recurrent, transformer
 ├── backend/vhdl/             # IRGraph → {filename: VHDL}, top level
 └── testing/                  # make_mlp / make_cnn, reference model, testbench, GHDL runner
 

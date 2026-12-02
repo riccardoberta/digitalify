@@ -89,6 +89,8 @@ testable on its own.
 | `concat` | input beats side by side (channel axis) | 1 beat/clock from every input |
 | `fifo` | first-in first-out buffer | 1/clock |
 | `lstm` | one LSTM time step per beat: a `linear` gate unit on `[x, h]`, tables, cell update; keeps `h`, `c` | 1 beat per step (`latency of the gate unit + 6` clocks) |
+| `attention` | multi-head self-attention of the `T` beats (Q, K, V) of an inference, held in one of two banks; per query and head: scores, fixed-point softmax, weighted sum of V | `T·(H·(3T + K·T + Q + 1) + 1) + 1` clocks per inference |
+| `layernorm` | per beat: Σx, Σx², integer square root, reciprocal, then `R(A·((u·r) >> ZS) + B)` per element | `3n + R + Q + 2` clocks per beat |
 
 * **Conv** (any kernel, stride, dilation, padding, groups): `[pad] → swg →
   linear`.  The window beat order is `(kh, kw, c)`, and the weights are
@@ -125,6 +127,35 @@ testable on its own.
   or thresholds on `S` composed with the activation table.  The products
   `f·c`, `i·g`, `o·tanh(c)` are requantised by factors checked on every
   reachable product.  A `Gather` of one time step becomes a `crop`.
+* **MatMul on a sequence** `(T, C)` applies the weights to every time step:
+  a `linear` stage on the `T` beats (a 1×1 convolution).  A `Transpose` that
+  only moves axes of size 1 (Brevitas' `(1, T, C)` ↔ `(T, 1, C)`) is a
+  reshape.
+* **Multi-head self-attention** (`digitalify/frontend/attention.py`).  Every
+  `Softmax` must read `MatMul(Q, K)` and feed `Quant → MatMul(·, V)`; Q, K and
+  V go back, through layout ops, scalar `Div` / `Mul` and one `Quant` each, to
+  one projection tensor `Z` (self-attention).  The layout ops are executed on
+  an array of indices of `Z`, which gives, for every head `h` and element `c`,
+  the feature of `Z` that Q, K and V read, and checks that rows are tokens;
+  likewise the output's layout ops give the head element of every output
+  feature.  The subgraph is rewritten as `Z → Mul(per-feature factor) →
+  Quant(per-feature scale) → MultiHeadAttention`, so the projection's
+  `linear` stage absorbs the `1/sqrt(dh)` and the three quantisers.  The
+  `attention` stage computes, per query `i` and head `h`, the integer scores
+  `S_j`, `d_j = max S - S_j`, `E_j = expo(d_j)` (a product of table entries,
+  one per 8-bit chunk of `d`), `R = N // ΣE` and the codes
+  `R_mode(E_j·R / 2^(FE+G))`, then `Σ_j P_j·v_j`.  The output is that
+  accumulator (scale `s_p·s_v`); the `Quant` before the output projection
+  becomes a `requant` stage.
+* **LayerNormalization → Quant** becomes `layernorm`: with `u_i = n·x_i - Σx`
+  and `W = n·Σx² - (Σx)²`, the normalised value is `u_i / sqrt(W + ε·n²/s_x²)`;
+  the stage computes `r ≈ 2^RB / sqrt(W + E)` with an integer square root and
+  a division, then `R_mode(A_i·((u_i·r) >> ZS) + B_i)`.
+* **ReduceMean** over the time axis becomes `global_pool` (scale `/ T`).
+* Softmax and layer norm are irrational: `digitalify/fixedpoint.py` sizes
+  every fixed-point width so that the value before rounding is within
+  `2^-30` LSB of the real one (the bounds are in its docstrings), and `verify`
+  executes such models in float64.
 * **Slice** of the spatial axes with step 1 becomes a `crop`: the "chomp"
   with which PyTorch TCNs drop the tail of a symmetrically padded convolution,
   or the last time step of a sequence before the classifier.
@@ -453,12 +484,14 @@ network out of the fit in turn.  Families without their own calibration use the
 digitalify/
 ├── ir/                       IntType, IRNode, IRGraph; dag.py: beat dependencies, FIFO depths;
 │                             flowsim.py: clock-by-clock model of the handshakes
-├── frontend/qonnx_importer   lowering of the ONNX patterns above
+├── frontend/qonnx_importer   lowering of the ONNX patterns above; attention.py: the attention rewrite
+├── fixedpoint.py             fixed-point softmax and layer norm (the stages' specification)
 ├── operators/
 │   ├── base.py               ports, core / skid wrapping, fork, pipeline option
 │   ├── linear.py             fully parallel and folded matrix-vector unit
 │   ├── window.py             pad, crop, swg, pool, global_pool, flatten, unflatten, upsample
 │   ├── recurrent.py          lstm (gate unit: a linear sub-entity)
+│   ├── transformer.py        attention, layernorm (fixed schedules)
 │   ├── merge.py              add, concat, fifo
 │   ├── activations.py        relu, lut, requant
 │   └── registry.py           op type → operator class
@@ -471,8 +504,9 @@ digitalify/
 
 ## 9. Limitations
 
-* `Mul` of two tensors (squeeze-and-excitation, attention) is not supported:
-  it needs a whole tensor buffered in one branch.
+* `Mul` of two tensors (squeeze-and-excitation, gating) is not supported:
+  it needs a whole tensor buffered in one branch.  Attention is supported as
+  a pattern (above), not through a generic product of two tensors.
 * No AXI4-Stream / Avalon-ST top-level wrappers; the ports follow the same
   rules, so a wrapper only renames them.
 * Pipeline registers are chosen per stage type, not from timing.
@@ -503,3 +537,12 @@ digitalify/
   hidden state, so a fully parallel gate unit still spends 7 or more clocks
   per step.  Several independent sequences interleaved in the loop would use
   it fully; not done.
+* Attention is self-attention without masks (no causal or padding mask, no
+  cross-attention, no `need_weights` output); a `LayerNormalization` needs a
+  `Quant` after it and normalises the last axis only.
+* The `attention` and `layernorm` stages are sequential (one score, one
+  exponential or one element per clock) and have no knob: their schedule
+  bounds the throughput (about 15,000 inferences/s at 200 MHz for `tf_har`).
+  Parallel heads or rows, a pipelined exponential and a square root computed
+  two bits per clock are the obvious ways to go faster; not done.  Their wide
+  fixed-point products (up to about 90 bits) are not pipelined either.

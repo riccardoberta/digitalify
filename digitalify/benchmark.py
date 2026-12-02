@@ -17,8 +17,8 @@ and compares with an earlier run (``report.compare(previous)``).
 
 The suite covers MLPs, CNNs, 1-D convolutions, depthwise-separable blocks,
 autoencoders (dense and convolutional), residual and inception-like
-networks, temporal convolutional networks, a U-Net, an LSTM, lookup-table and
-threshold activations, and low and mixed precision.
+networks, temporal convolutional networks, a U-Net, an LSTM, a transformer
+encoder, lookup-table and threshold activations, and low and mixed precision.
 """
 
 from __future__ import annotations
@@ -78,6 +78,16 @@ def _tcn_block(c, d, *, chomp=False, shortcut=None):
         first = [dict(type="conv", out=c, kernel=3, dilation=d, causal=True)]
     return dict(type="block", body=first + [dict(type="conv", out=c, kernel=3, dilation=d, causal=True,
                                                     relu=False, bits=5)], shortcut=shortcut or [])
+
+
+def _encoder(d, heads, hidden):
+    """Transformer encoder block (post-norm, as PyTorch's default): self-
+    attention + residual, LayerNorm, MLP + residual, LayerNorm."""
+    return [dict(type="block", body=[dict(type="attention", heads=heads)], relu=False, bits=None),
+            dict(type="layernorm", bits=8),
+            dict(type="block", body=[dict(type="linear", out=hidden, bits=8),
+                                     dict(type="linear", out=d, relu=False, bits=None)], relu=False, bits=None),
+            dict(type="layernorm", bits=8)]
 
 
 def _mnist():
@@ -209,6 +219,12 @@ SUITE: dict[str, BenchmarkCase] = {c.name: c for c in [
         _cnn((128, 6), [dict(type="lstm", hidden=32), dict(type="last"),
                         dict(type="linear", out=6, relu=False, bits=8)],
              weight_bits=8, act_bits=8, name="lstm_har", seed=24), fps=20_000),
+    BenchmarkCase(
+        "tf_har", "Transformer", "activity recognition: 6 IMU channels x 32 steps, per-step embedding to 16, "
+        "one encoder block (2-head self-attention, LayerNorm, MLP 32), mean over time, linear6",
+        _cnn((32, 6), [dict(type="linear", out=16, relu=False, bits=8)] + _encoder(16, 2, 32)
+             + [dict(type="mean_tokens"), dict(type="linear", out=6, relu=False, bits=8)],
+             weight_bits=8, act_bits=8, name="tf_har", seed=25), fps=5_000),
 ]}
 
 

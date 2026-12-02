@@ -16,6 +16,10 @@ per sample) and is the specification its VHDL must match:
   unflatten    (1, 1, N) → (H, W, C): element (p, c) = x[order[p·C + c]]
   lstm         per time step: gate codes by thresholds on Σ w·[x, h], then
                c = clip(rq(f·c) + rq(i·g)), h = rq(o·tanh_table[c])
+  attention    per head h and query token i: S[j] = Σ_c q[i,c]·k[j,c],
+               P = softmax_codes(S), out[i,c] = Σ_j P[j]·v[j,c]
+               (digitalify.fixedpoint)
+  layernorm    per beat: layernorm_codes(x) (digitalify.fixedpoint)
   upsample     each pixel → SH x SW block: copies (nearest), the pixel then
                zeros (zeros), or slices dy·SW + dx of the beat (shuffle)
   lut          out = table[table_of[c]][x - in_lo]
@@ -33,6 +37,7 @@ from __future__ import annotations
 
 import numpy as np
 
+from digitalify.fixedpoint import layernorm_codes, softmax_codes
 from digitalify.ir.graph import IRGraph
 from digitalify.ir.node import IRNode
 from digitalify.quant import shift_round
@@ -142,6 +147,26 @@ def _lstm(x: np.ndarray, node: IRNode) -> np.ndarray:
     return out
 
 
+def attention_scores(z: np.ndarray, a: dict):
+    """Q·K scores (n, H, T, T) and V (n, H, T, dh) of beats *z* (n, T, F)."""
+    n, t_len, _ = z.shape
+    heads, dh = a["heads"], a["head_dim"]
+    q, k, v = (z[:, :, np.asarray(a[f"{c}_index"])].reshape(n, t_len, heads, dh).transpose(0, 2, 1, 3)
+               for c in "qkv")
+    return np.einsum("nhic,nhjc->nhij", q, k), v
+
+
+def _attention(x: np.ndarray, node: IRNode) -> np.ndarray:
+    a = node.attrs
+    z = x[:, 0]                                            # (n, T, F)
+    s, v = attention_scores(z, a)
+    p = softmax_codes(s, a)
+    o = np.einsum("nhij,nhjc->nhic", p, v)                 # (n, H, T, dh)
+    n, heads, t_len, dh = o.shape
+    o = o.transpose(0, 2, 1, 3).reshape(n, t_len, heads * dh)[:, :, np.asarray(a["out_index"])]
+    return o[:, None]
+
+
 def _pool(x: np.ndarray, node: IRNode) -> np.ndarray:
     c = node.out_features
     win = x.reshape(*x.shape[:3], -1, c)               # (n, H, W, KH·KW, C)
@@ -191,6 +216,8 @@ _STAGES = {
     "unflatten": _unflatten,
     "upsample": _upsample,
     "lstm": _lstm,
+    "attention": _attention,
+    "layernorm": lambda x, node: layernorm_codes(x, node.attrs),
     "lut": _lut,
     "requant": _requant_node,
     "fifo": lambda x, node: x,

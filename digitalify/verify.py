@@ -5,6 +5,11 @@ The VHDL testbench proves that the generated hardware matches the integer
 reference model.  This module proves that the reference model matches the
 *original* QONNX model, executed by ``qonnx.core.onnx_exec`` in floating
 point.  Together they guarantee  hardware ≡ QONNX model.
+
+Models with Softmax or LayerNormalization are executed in float64: their
+stages compute the real-valued result, correctly rounded except within a
+tiny distance of a rounding boundary (see ``docs/dataflow_design.md``), and
+float32 decides values near those boundaries by its own rounding errors.
 """
 
 from __future__ import annotations
@@ -12,6 +17,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
+import onnx
+from onnx import TensorProto, numpy_helper
 
 from digitalify.frontend.qonnx_importer import from_qonnx, load_qonnx
 from digitalify.ir.graph import IRGraph
@@ -64,6 +71,46 @@ class VerificationResult:
                 f"QONNX, max error {self.max_error_lsb:.3g} LSB{note}")
 
 
+#: Ops whose real-valued result float32 approximates too coarsely: a model
+#: containing one is checked against a float64 execution.
+FLOAT64_OPS = {"Softmax", "LayerNormalization"}
+
+
+def float64_model(mw):
+    """A copy of a QONNX model whose float tensors are float64."""
+    from qonnx.core.modelwrapper import ModelWrapper
+
+    m = onnx.ModelProto()
+    m.CopyFrom(mw.model)
+    g = m.graph
+    for i, t in enumerate(g.initializer):
+        a = numpy_helper.to_array(t)
+        if a.dtype == np.float32:
+            g.initializer[i].CopyFrom(numpy_helper.from_array(a.astype(np.float64), t.name))
+    for v in list(g.input) + list(g.output) + list(g.value_info):
+        if v.type.tensor_type.elem_type == TensorProto.FLOAT:
+            v.type.tensor_type.elem_type = TensorProto.DOUBLE
+    return ModelWrapper(m)
+
+
+def execute_float64(mw64, inputs: dict, full_context: bool = False) -> dict:
+    """Execute a :func:`float64_model` node by node (qonnx custom ops such as
+    Quant return float32: their exact values are widened again).  Returns the
+    graph outputs, or every tensor with *full_context*."""
+    from qonnx.core.onnx_exec import execute_node
+    from qonnx.util.basic import get_preferred_qonnx_opset
+
+    ctx = mw64.make_empty_exec_context()
+    ctx.update({k: np.asarray(v, dtype=np.float64) for k, v in inputs.items()})
+    opsets = {o.domain: o.version for o in mw64.model.opset_import}
+    for node in mw64.graph.node:
+        for t in node.input:
+            if t and getattr(ctx.get(t), "dtype", None) == np.float32:
+                ctx[t] = ctx[t].astype(np.float64)
+        execute_node(node, ctx, mw64.graph, opsets.get(node.domain, get_preferred_qonnx_opset()))
+    return ctx if full_context else {o.name: ctx[o.name] for o in mw64.graph.output}
+
+
 def verify(
     model,
     ir: IRGraph | None = None,
@@ -71,6 +118,7 @@ def verify(
     seed: int = 0,
     tolerance_lsb: float = 0.0,
     inputs: np.ndarray | None = None,
+    precision: str = "auto",
 ) -> VerificationResult:
     """
     Compare the integer reference model of *model* with QONNX execution.
@@ -90,6 +138,9 @@ def verify(
     inputs : np.ndarray, optional
         Integer inputs in stream order, shape ``(n, H·W·C)`` (for example
         ``ir.quantize_input(images)``), used instead of generated vectors.
+    precision : "auto" | "float32" | "float64"
+        Arithmetic of the QONNX execution.  ``"auto"``: float64 when the
+        model contains Softmax or LayerNormalization, float32 otherwise.
     """
     from qonnx.core.onnx_exec import execute_onnx
 
@@ -106,18 +157,28 @@ def verify(
     out_name = mw.graph.output[0].name
     in_shape = mw.get_tensor_shape(in_name)
 
+    if precision == "auto":
+        precision = "float64" if any(n.op_type in FLOAT64_OPS for n in mw.graph.node) else "float32"
+    if precision not in ("float32", "float64"):
+        raise ValueError(f"precision must be 'auto', 'float32' or 'float64', got {precision!r}")
+    mw64 = float64_model(mw) if precision == "float64" else None
+
     golden = np.empty(reference.shape, dtype=np.float64)
     onnx_inputs = ir.stream_to_onnx(inputs, "input")
     for k in range(len(inputs)):
         x = (onnx_inputs[k].astype(np.float64) * ir.input_scale).astype(np.float32).reshape(in_shape)
-        y = np.asarray(execute_onnx(mw, {in_name: x})[out_name], dtype=np.float64)
+        if mw64 is None:
+            y = execute_onnx(mw, {in_name: x})[out_name]
+        else:
+            y = execute_float64(mw64, {in_name: x})[out_name]
+        y = np.asarray(y, dtype=np.float64)
         golden[k] = ir.onnx_to_stream(y.reshape(1, *ir.output_shape), "output")[0] / ir.output_scale
 
     err = np.abs(golden - reference)
-    # QONNX runs in float32: allow its rounding noise (a few ulp of the largest
+    # Allow the rounding noise of the execution (a few ulp of the largest
     # value seen on each output) on top of the requested tolerance.  For
     # requantised outputs (|value| < 2^bits) this stays far below half an LSB.
-    float_noise = np.abs(golden).max(axis=0, keepdims=True) * 4e-6
+    float_noise = np.abs(golden).max(axis=0, keepdims=True) * (4e-6 if mw64 is None else 1e-12)
     bad = err > tolerance_lsb + 1e-3 + float_noise
     linear = [n for n in ir.nodes if n.op_type == "linear"]
     requants = [n.attrs["requant"] for n in linear if n.attrs["requant"] is not None]
