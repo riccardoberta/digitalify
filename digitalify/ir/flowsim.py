@@ -98,6 +98,10 @@ def simulate_flow(ir: IRGraph, handler_of, depths: dict[str, int], n_frames: int
             seen = np.maximum.accumulate(np.concatenate([[-1], need]))[:-1]
             s.takes = (need > seen).tolist()
             s.n_pos = len(need)
+        elif op == "lstm":
+            s.kind = "folded"                        # one step per loop through the gate unit
+            s.items = h.step_clocks(node)
+            s.lat = 1
         elif op == "linear" and h.folding is not None and tuple(h.fold(node)) != tuple(node.attrs["weight"].shape):
             s.kind = "folded"
             out_f, in_f = node.attrs["weight"].shape

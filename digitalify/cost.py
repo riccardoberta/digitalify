@@ -165,6 +165,23 @@ def stage_features(node, plan=None, device=None, rules: Rules | None = None) -> 
 
     if op == "linear":
         f.update(_linear_features(node, handler, dev, rules))
+    elif op == "lstm":
+        from digitalify.operators.recurrent import gate_node
+        a = node.attrs
+        f.update(_linear_features(gate_node(node), handler._gates(node), dev, rules))
+        hid = int(a["hidden"])
+        gb, cb, tb = a["gate_dtype"].bits + 1, a["cell_dtype"].bits + 1, a["tanh_dtype"].bits + 1
+        yb = node.output_dtype.bits
+        prods = ((gb, cb), (gb, gb), (gb, tb))                               # f·c, i·g, o·tanh(c)
+        f["dsps"] += hid * sum(_dsp_blocks(p, q, dev) for p, q in prods if _is_dsp(p, q, rules))
+        f["cell_mul_bits"] = float(hid * sum(p * q for p, q in prods if not _is_dsp(p, q, rules)))
+        f["cell_reg_bits"] = float(hid * (4 * gb + 2 * cb + (gb + cb) + 2 * gb + (gb + tb) + yb))
+        tables = hid * lut_rom(len(a["tanh_table"]), tb - 1)                 # tanh(c), one per unit
+        if a.get("gate_mode") == "requant":                                  # gate code tables
+            tables += len(a["gates"]) * hid * lut_rom(np.asarray(a["gate_tables"]).shape[1], gb - 1)
+        f["table_lut"] = f.get("table_lut", 0.0) + tables
+        # per unit: rq(f·c), rq(i·g) and their saturating sum, rq(o·tanh(c)): adders, rounding, clipping
+        f["cell_logic_bits"] = float(hid * (2 * (gb + cb) + 2 * cb + (gb + tb) + yb))
     elif op == "swg":
         kh, kw = node.attrs["kernel"]
         dh, dw = node.attrs.get("dilation", (1, 1))

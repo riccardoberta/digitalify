@@ -88,6 +88,7 @@ testable on its own.
 | `add` | `acc = Σ_k m_k[c]·x_k[c]`, `[ReLU]`, requantisation | 1 beat/clock from every input |
 | `concat` | input beats side by side (channel axis) | 1 beat/clock from every input |
 | `fifo` | first-in first-out buffer | 1/clock |
+| `lstm` | one LSTM time step per beat: a `linear` gate unit on `[x, h]`, tables, cell update; keeps `h`, `c` | 1 beat per step (`latency of the gate unit + 6` clocks) |
 
 * **Conv** (any kernel, stride, dilation, padding, groups): `[pad] → swg →
   linear`.  The window beat order is `(kh, kw, c)`, and the weights are
@@ -113,6 +114,17 @@ testable on its own.
   are checked to repeat every pixel exactly `S` times.
 * **Reshape** of a vector into an image that image layers read (the decoder
   of an autoencoder) becomes `unflatten`.
+* **QuantLSTMCell** (Brevitas `QuantLSTM`) becomes `lstm`.  The sequence
+  `(T, C)` is streamed as `T` beats of `C` elements (ONNX order already, the
+  graph's layout `"tc"`).  The gate unit's rows are the four gates (three with
+  CIFG) of every hidden unit over the columns `[x, h]`; the x and h columns
+  are scaled to a common unit per row.  A gate is `Q(act(Q_acc(u·S + b)))`,
+  monotone in the integer sum `S`: either the accumulator code by a
+  fixed-point factor and a table per gate, when that agrees with the exact
+  rounding on every reachable `S` (compared through the thresholds of both),
+  or thresholds on `S` composed with the activation table.  The products
+  `f·c`, `i·g`, `o·tanh(c)` are requantised by factors checked on every
+  reachable product.  A `Gather` of one time step becomes a `crop`.
 * **Slice** of the spatial axes with step 1 becomes a `crop`: the "chomp"
   with which PyTorch TCNs drop the tail of a symmetrically padded convolution,
   or the last time step of a sequence before the classifier.
@@ -446,6 +458,7 @@ digitalify/
 │   ├── base.py               ports, core / skid wrapping, fork, pipeline option
 │   ├── linear.py             fully parallel and folded matrix-vector unit
 │   ├── window.py             pad, crop, swg, pool, global_pool, flatten, unflatten, upsample
+│   ├── recurrent.py          lstm (gate unit: a linear sub-entity)
 │   ├── merge.py              add, concat, fifo
 │   ├── activations.py        relu, lut, requant
 │   └── registry.py           op type → operator class
@@ -483,3 +496,10 @@ digitalify/
   zeros it inserts: `(S_H·S_W)` times more products than needed.  The
   kernel = stride case (the usual U-Net up-convolution) has no such waste.
 * `Resize` only by nearest neighbour and integer factors (no bilinear).
+* LSTMs run forward only and batch first; bidirectional layers would need the
+  whole sequence before the first step.  The last cell state cannot be an
+  output.  Brevitas' `QuantRNN` has no QONNX export, and Brevitas has no GRU.
+* An LSTM computes one step at a time: the gate unit waits for the previous
+  hidden state, so a fully parallel gate unit still spends 7 or more clocks
+  per step.  Several independent sequences interleaved in the loop would use
+  it fully; not done.

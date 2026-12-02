@@ -44,8 +44,11 @@ class CalibrationRun:
 
 
 def _extra_cases() -> dict[str, Callable]:
-    from digitalify.benchmark import _mlp
+    from digitalify.benchmark import _cnn, _mlp
     return {
+        "lstm_stack": _cnn((49, 10), [dict(type="lstm", hidden=16), dict(type="lstm", hidden=16),
+                                      dict(type="last"), dict(type="linear", out=12, relu=False, bits=8)],
+                           weight_bits=8, act_bits=8, name="lstm_stack", seed=25),
         "mlp_w3": _mlp(layer_sizes=[32, 32, 16], weight_bits=3, act_bits=4, output_bits=8,
                        name="mlp_w3", seed=21),
         "mlp_w8": _mlp(layer_sizes=[32, 32, 16], weight_bits=8, act_bits=8, output_bits=8,
@@ -84,6 +87,9 @@ DEFAULT_RUNS: list[CalibrationRun] = [
     # autoencoder and U-Net: upsampling, unflatten, long skip connections
     CalibrationRun("conv_ae", 3e5), CalibrationRun("conv_ae", 1e5), CalibrationRun("conv_ae", 2e4),
     CalibrationRun("unet_tiny", 3e5), CalibrationRun("unet_tiny", 1e5), CalibrationRun("unet_tiny", 2e4),
+    # recurrent network: the lstm stage (gate unit folded or not, cell update)
+    CalibrationRun("lstm_har", 1e5), CalibrationRun("lstm_har", 2e4), CalibrationRun("lstm_har", 5e3),
+    CalibrationRun("lstm_stack", 5e4), CalibrationRun("lstm_stack", 1e4),
 ]
 
 #: The runs with weight ROMs in block RAM.
@@ -94,6 +100,9 @@ TCN_RUNS = [r for r in DEFAULT_RUNS if r.case == "tcn_har"]
 
 #: The runs of the convolutional autoencoder and the U-Net.
 UPSAMPLING_RUNS = [r for r in DEFAULT_RUNS if r.case in ("conv_ae", "unet_tiny")]
+
+#: The runs of the recurrent network.
+RNN_RUNS = [r for r in DEFAULT_RUNS if r.case in ("lstm_har", "lstm_stack")]
 
 
 def build_case(case: str):

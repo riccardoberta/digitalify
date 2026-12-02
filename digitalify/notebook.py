@@ -39,11 +39,11 @@ def plan_html(plan: Plan) -> str:
     bott = plan.estimate.get("bottleneck")
     for name, k in plan.nodes.items():
         est = k.get("estimate", {})
-        if k["op"] == "linear":
+        if k["op"] in ("linear", "lstm"):
             fold = "parallel" if est.get("parallel") else f"{k['fold'][0]} &times; {k['fold'][1]}"
             if not est.get("parallel") and k.get("memory") == "bram":
                 fold += ", weights in BRAM"
-            thr = "yes" if k["thresholds"] else "no"
+            thr = "yes" if k.get("thresholds", k["op"] == "lstm") else "no"
         elif k["op"] == "fifo":
             fold, thr = (f"depth {k['depth']}" if k["depth"] else "none (wired)"), "&ndash;"
         else:
@@ -234,6 +234,18 @@ class PlanEditor:
                                           tooltip="Where a folded stage keeps its weights")
                 row = [label, ws["fold"], ws["memory"], *(ws[f] for f in LINEAR_FLAGS[:2]), ws["tree_every"],
                        *(ws[f] for f in LINEAR_FLAGS[2:4]), ws["mult_depth"], ws["round"], ws["thresholds"]]
+            elif knobs["op"] == "lstm":
+                from digitalify.planner import _stage_clocks
+                out_f, in_f = (int(d) for d in node.attrs["weight"].shape)
+                options = sorted(((pe, s) for pe in _divisors(out_f) for s in _divisors(in_f)),
+                                 key=lambda f: (-f[0] * f[1], f[0]))
+                ws["fold"] = w.Dropdown(
+                    options=[(("parallel" if f == (out_f, in_f) else f"{f[0]} x {f[1]}")
+                              + f"  ({f[0] * f[1]} mult, {_stage_clocks(node, f):,} clk)", f)
+                             for f in options],
+                    value=tuple(knobs["fold"]), layout=w.Layout(width="260px"))
+                row = [label, ws["fold"], w.HTML(f"<small>LSTM, {node.attrs['hidden']} hidden units: "
+                                                 "fold of the gate unit</small>")]
             elif knobs["op"] == "fifo":
                 lag = int(node.attrs.get("lag", 0))
                 ws["depth"] = w.BoundedIntText(value=int(knobs["depth"]), min=0, max=1 << 20,
@@ -268,6 +280,8 @@ class PlanEditor:
             knobs["pipeline"] = stages
             knobs["thresholds"] = bool(ws["thresholds"].value)
             knobs["memory"] = ws["memory"].value
+        elif knobs["op"] == "lstm":
+            knobs["fold"] = list(ws["fold"].value)
         elif knobs["op"] == "fifo":
             knobs["depth"] = int(ws["depth"].value)
         else:

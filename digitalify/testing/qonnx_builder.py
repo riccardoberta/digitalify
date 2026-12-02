@@ -202,6 +202,11 @@ def make_cnn(
     * ``upsample``: Resize, nearest neighbour by ``scale`` (2); ``ctm`` and
       ``nearest_mode`` (default "asymmetric" / "floor", as PyTorch exports).
     * ``unflatten``: Reshape of a vector to ``shape`` (e.g. ``(C, H, W)``).
+    * ``lstm``: a Brevitas ``QuantLSTMCell`` on a sequence ``(T, C)`` (the
+      input shape is then ``(T, C)``, batch first): ``hidden``, ``cifg``
+      (False), ``quant`` (``{quantiser: (scale, bits, signed)}`` overriding
+      the defaults: 8 bits, sigmoids at 1/255, the rest powers of two).
+    * ``last``: Gather of the last time step of a sequence.
     * ``linear``: ``out``, ``bias``, ``relu``, ``bits`` - on a flat tensor.
     * ``maxpool`` / ``avgpool``: ``kernel`` (2), ``stride`` (= kernel), ``pad`` (0).
     * ``gap``: GlobalAveragePool.
@@ -242,6 +247,50 @@ def make_cnn(
             [out], domain=QONNX_DOMAIN, name=f"Quant_{out}",
             signed=int(signed), narrow=int(narrow), rounding_mode="ROUND"))
         return out
+
+    def lstm(spec, x, shape):
+        """A Brevitas-style ``QuantLSTMCell`` on a sequence ``(T, C)``."""
+        from digitalify.frontend.lstm_cell import DOMAIN, GATES, QUANTIZERS
+        t_len, c_in = shape
+        hid = spec["hidden"]
+        cifg = bool(spec.get("cifg", False))
+        q_specs = {   # (scale, bits, signed)
+            "output": (2.0 ** -7, 8, True), "cell_state": (2.0 ** -7, 8, True),
+            "input_acc": (2.0 ** -5, 8, True), "forget_acc": (2.0 ** -5, 8, True),
+            "cell_acc": (2.0 ** -5, 8, True), "output_acc": (2.0 ** -5, 8, True),
+            "input_sigmoid": (1 / 255, 8, False), "forget_sigmoid": (1 / 255, 8, False),
+            "cell_tanh": (2.0 ** -7, 8, True), "output_sigmoid": (1 / 255, 8, False),
+            "hidden_state_tanh": (2.0 ** -7, 8, True)}
+        q_specs.update(spec.get("quant", {}))
+        # Brevitas quantises the input with the layer's io quantiser, the
+        # output's: x and h share a scale
+        s_out, b_out, sg_out = q_specs["output"]
+        x = quant(x, np.float32(s_out), b_out, sg_out)
+        ins = [x]
+        zero = const(uid("h0"), np.zeros((1, hid)))
+        ins += [zero, zero]
+        w_in, w_hid, biases = [], [], []
+        for g in GATES:
+            s_w = pow2(5, 7)
+            for cols, store in ((c_in, w_in), (hid, w_hid)):
+                w = rng.integers(-(2 ** (weight_bits - 1)) + 1, 2 ** (weight_bits - 1), size=(hid, cols)) * s_w
+                store.append(quant(const(uid("W"), w), s_w, weight_bits, True, narrow=True))
+            biases.append(const(uid("b"), rng.integers(-64, 64, size=hid) * s_w * 2.0 ** -3))
+        ins += w_in + w_hid + biases
+        attrs = {"batch_first": 1, "reverse_input": 0, "cifg": int(cifg)}
+        for name in QUANTIZERS:
+            scale, bits, signed = q_specs[name]
+            ins += [const(uid("qs"), np.float32(scale)), const(uid("qz"), 0.0), const(uid("qb"), float(bits))]
+            attrs[f"{name}_signed"] = int(signed)
+            attrs[f"{name}_narrow"] = 0
+            attrs[f"{name}_rounding_mode"] = "ROUND"
+        y = uid("lstm")
+        nodes.append(helper.make_node("QuantLSTMCell", ins, [y, uid("h_last"), uid("c_last")], domain=DOMAIN,
+                                      name=f"QuantLSTMCell_{y}", **attrs))
+        act_scale[y] = np.float32(q_specs["output"][0])
+        return y, [t_len, hid]
+
+    act_scale = {}
 
     def apply(spec, x, shape, out_name=None):
         """Append one layer; returns the new tensor name and shape."""
@@ -301,6 +350,14 @@ def make_cnn(
                 nodes.append(helper.make_node("BatchNormalization", [x, *bn], [y], name=f"BN_{y}",
                                               epsilon=1e-5))
                 x = y
+        elif kind == "lstm":
+            return lstm(spec, x, shape)
+        elif kind == "last":
+            y = uid("gather")
+            idx = uid("idx")
+            inits.append(numpy_helper.from_array(np.array(-1, dtype=np.int64), idx))
+            nodes.append(helper.make_node("Gather", [x, idx], [y], axis=1, name=f"Gather_{y}"))
+            return y, shape[1:]
         elif kind == "upsample":
             s = spec.get("scale", 2)
             nd = len(shape) - 1

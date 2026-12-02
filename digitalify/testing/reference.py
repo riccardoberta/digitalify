@@ -14,6 +14,8 @@ per sample) and is the specification its VHDL must match:
   global_pool  per-channel sum over all beats
   flatten      (H, W, C) → (1, 1, H·W·C), HWC order
   unflatten    (1, 1, N) → (H, W, C): element (p, c) = x[order[p·C + c]]
+  lstm         per time step: gate codes by thresholds on Σ w·[x, h], then
+               c = clip(rq(f·c) + rq(i·g)), h = rq(o·tanh_table[c])
   upsample     each pixel → SH x SW block: copies (nearest), the pixel then
                zeros (zeros), or slices dy·SW + dx of the beat (shuffle)
   lut          out = table[table_of[c]][x - in_lo]
@@ -99,6 +101,47 @@ def _unflatten(x: np.ndarray, node: IRNode) -> np.ndarray:
     return x.reshape(x.shape[0], -1)[:, np.asarray(node.attrs["order"])]
 
 
+def _rq(p: np.ndarray, rq: dict) -> np.ndarray:
+    """clip(R(p · m / 2^n)) of an integer array."""
+    fn = np.frompyfunc(lambda v: shift_round(int(v) * rq["multiplier"], rq["shift"], rq["rounding"]), 1, 1)
+    return np.clip(fn(p).astype(np.int64), rq["clip_min"], rq["clip_max"])
+
+
+def lstm_step(xt: np.ndarray, h: np.ndarray, c: np.ndarray, a: dict):
+    """One step of the ``lstm`` stage on integer codes: ``(h, c)`` after
+    input beat *xt* (all arrays ``(n, ...)``)."""
+    hid = a["hidden"]
+    z = np.concatenate([xt, h], axis=-1)
+    s = z @ a["weight"].T
+    if a.get("gate_mode") == "requant":
+        q = _requant((s << a["bias_frac_bits"]) + a["bias"], a["requant"]) - a["acc_lo"]
+        tables = np.asarray(a["gate_tables"])
+        gate = {g: tables[k][q[..., k * hid:(k + 1) * hid]] for k, g in enumerate(a["gates"])}
+    else:
+        codes = a["threshold_base"] + (s[..., None] >= a["thresholds"]).sum(axis=-1)
+        gate = {g: codes[..., k * hid:(k + 1) * hid] for k, g in enumerate(a["gates"])}
+    if a["cifg"]:
+        gate["forget"] = a["q_one"] - gate["input"]
+    fc = _rq(gate["forget"] * c, a["rq_fc"])
+    ig = _rq(gate["input"] * gate["cell"], a["rq_ig"])
+    c = np.clip(fc + ig, a["rq_fc"]["clip_min"], a["rq_fc"]["clip_max"])
+    ht = np.asarray(a["tanh_table"])[c - a["cell_lo"]]
+    h = _rq(gate["output"] * ht, a["rq_h"])
+    return h, c
+
+
+def _lstm(x: np.ndarray, node: IRNode) -> np.ndarray:
+    n, _, t_len, _ = x.shape
+    hid = node.attrs["hidden"]
+    h = np.zeros((n, hid), dtype=np.int64)
+    c = np.zeros((n, hid), dtype=np.int64)
+    out = np.empty((n, 1, t_len, hid), dtype=np.int64)
+    for t in range(t_len):
+        h, c = lstm_step(x[:, 0, t, :], h, c, node.attrs)
+        out[:, 0, t, :] = h
+    return out
+
+
 def _pool(x: np.ndarray, node: IRNode) -> np.ndarray:
     c = node.out_features
     win = x.reshape(*x.shape[:3], -1, c)               # (n, H, W, KH·KW, C)
@@ -147,6 +190,7 @@ _STAGES = {
     "flatten": lambda x, node: x.reshape(x.shape[0], 1, 1, -1),
     "unflatten": _unflatten,
     "upsample": _upsample,
+    "lstm": _lstm,
     "lut": _lut,
     "requant": _requant_node,
     "fifo": lambda x, node: x,

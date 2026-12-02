@@ -2,7 +2,7 @@
 
 Digitalify turns a quantised neural network in **QONNX** format into synthesisable, **bit-exact**, streaming VHDL-2008.
 
-The model can come from Brevitas (`export_qonnx`), from QKeras (through `qonnx.converters`) or be built by hand. The output is plain VHDL with no vendor primitives, ready for Vivado, Quartus or any other synthesis flow. Digitalify supports MLPs, 1-D and 2-D convolutional networks, residual and inception-like networks, temporal convolutional networks (TCN), convolutional autoencoders and U-Nets, and does not depend on any training framework.
+The model can come from Brevitas (`export_qonnx`), from QKeras (through `qonnx.converters`) or be built by hand. The output is plain VHDL with no vendor primitives, ready for Vivado, Quartus or any other synthesis flow. Digitalify supports MLPs, 1-D and 2-D convolutional networks, residual and inception-like networks, temporal convolutional networks (TCN), convolutional autoencoders and U-Nets, LSTMs, and does not depend on any training framework.
 
 You give it a model, a device and an objective: a throughput, a resource budget, or both. Digitalify proposes the parallelism of every layer, estimates throughput, latency and resources, and lets you change any choice before generating the hardware. It is meant to be used from a Jupyter notebook.
 
@@ -96,7 +96,7 @@ The planner chooses them as follows:
 
 The estimates are:
 
-* **Throughput.** Clocks per inference in steady state, set by the slowest stage. GHDL simulations of the benchmark CNNs, the autoencoder and the U-Net, at two or three throughputs each, reach it exactly in steady state; the TCN within 1 %. The planner checks every plan with a clock-by-clock model of the handshakes, which reproduces GHDL, and deepens the FIFOs that would hold the network back.
+* **Throughput.** Clocks per inference in steady state, set by the slowest stage. GHDL simulations of the benchmark CNNs, the autoencoder, the U-Net and the LSTM, at two or three throughputs each, reach it exactly in steady state; the TCN within 1 %. The planner checks every plan with a clock-by-clock model of the handshakes, which reproduces GHDL, and deepens the FIFOs that would hold the network back.
 * **Latency.** Clocks without stalls along the slowest path.
 * **Resources.** LUT, FF, DSP and BRAM from the [resource model](#resource-model).
 
@@ -126,6 +126,8 @@ Without a plan, `convert` and `simulate` take the knobs directly: `folding={"lin
 | `ConvTranspose` with any other kernel, stride, padding or `output_padding` | `upsample` (zero insertion) `→ [pad] → swg → linear` with the flipped kernel |
 | `Resize` / `Upsample`, nearest neighbour by integer factors | `upsample` |
 | `Slice` of the time / spatial axes with step 1 (a TCN's "chomp", the last time step) | `crop` |
+| `QuantLSTMCell` (Brevitas `QuantLSTM`: one node per layer, batch first, CIFG too) | `lstm` |
+| `Gather` of one time step of a sequence (e.g. the last one) | `crop` |
 | … each followed by `[Add / Sub / Mul / Div by constants, BatchNormalization]… [Relu] [Quant]` | fused into the `linear` stage |
 | `MaxPool` (with padding) / `AveragePool` (no padding) | `[pad] → swg → pool` |
 | `GlobalAveragePool` | `global_pool` |
@@ -144,8 +146,18 @@ Weights can have any bit width and per-tensor or per-channel scales. Each activa
 
 Anything else is rejected at import time, before any VHDL is written:
 
-* `UnsupportedOperatorError`: unknown op, `Add` with broadcasting, `Concat` off the channel axis, a branch that does not reach the output, `Slice` of the channel axis or with a step, `Resize` other than nearest neighbour by integer factors, grouped or dilated `ConvTranspose`, bipolar 1-bit quantisation, ...
+* `UnsupportedOperatorError`: unknown op, `Add` with broadcasting, `Concat` off the channel axis, a branch that does not reach the output, `Slice` of the channel axis or with a step, `Resize` other than nearest neighbour by integer factors, grouped or dilated `ConvTranspose`, bidirectional LSTMs or a used last cell state, bipolar 1-bit quantisation, ...
 * `QONNXImportError`: unquantised input or weights, non-zero zero-point, an `Add` of tensors with unrelated scales and no `Quant` after it.
+
+### LSTMs
+
+Brevitas exports a `QuantLSTM` layer as a `QuantLSTMCell` node, which qonnx cannot run by itself. Digitalify registers an implementation of it (`digitalify/frontend/lstm_cell.py`) that reproduces Brevitas exactly, so `verify` works as for any other model. In hardware, an `lstm` stage takes one time step per input beat and keeps the hidden and cell states:
+
+* **Gates.** Every gate is a monotone function of an integer sum over `[x, h]`. A `linear` unit computes the sums, folded by the plan's `fold` knob like any linear stage. It requantises them to the accumulator's code, and a table gives the sigmoid or tanh. The importer uses that form only where it is exact on every reachable sum; otherwise the gates are thresholds on the sum, also exact, but larger.
+* **Cell update.** `c = clip(rq(f·c) + rq(i·g))`, `h = rq(o·tanh(c))`, with `tanh(c)` from a table. Every requantisation factor is checked exhaustively over the reachable products.
+* **Rate.** A step is a loop through the gate unit, so the stage takes one time step every few clocks (7 for `lstm_har` fully parallel), more when the gate unit is folded (72 with 2 × 38 multipliers). The plan's estimate counts them exactly.
+
+QONNX computes the LSTM in float32. Where float32 cannot hold a value exactly, it rounds by its own arithmetic, and the recurrence carries any difference from the exact hardware on. With Brevitas' defaults that never happens. It can happen when the cell state and the tanh outputs have different scales (a product lands within float32 rounding of half an LSB), or when the input and the hidden state have very different scales (the gate sums exceed 24 bits). The importer warns in both cases.
 
 ## Integer arithmetic
 
@@ -268,12 +280,12 @@ A FIFO deeper than 64 words with at least 9216 bits goes to block RAM, smaller o
 * a weight ROM in block RAM stores only its distinct varying bit columns: constant columns become logic and identical columns are shared, which matters for shallow ROMs and depthwise layers. Its depth is not split: it takes the cheapest RAMB18 or RAMB36 shape that holds it whole;
 * a weight ROM in LUTs stays in LUTs.
 
-The 7-series model is fitted on 61 syntheses on an Artix-7 XC7A200T (814 stages): fully parallel and folded plans at two or three throughputs per network, plans without pipeline registers, branching networks, weight ROMs in block RAM, a TCN with dilated windows, and a convolutional autoencoder and a U-Net with upsamplings. Each network is predicted by a model fitted without it:
+The 7-series model is fitted on 66 syntheses on an Artix-7 XC7A200T (836 stages): fully parallel and folded plans at two or three throughputs per network, plans without pipeline registers, branching networks, weight ROMs in block RAM, a TCN with dilated windows, a convolutional autoencoder and a U-Net with upsamplings, and two LSTMs (one layer of 32 units, two stacked layers of 16). Each network is predicted by a model fitted without it:
 
 | Resource | Median error | Worst |
 |---|---:|---:|
-| LUT | 7 % | 43 % (fully parallel MLPs) |
-| FF | 3 % | 24 % |
+| LUT | 6 % | 43 % (fully parallel MLPs) |
+| FF | 3.5 % | 79 % (an LSTM's widest gate unit; 24 % without it) |
 | DSP | exact | exact |
 | BRAM | exact | exact |
 
@@ -308,7 +320,8 @@ calibrate("benchmarks/calibration/xc7a200t.json")      # writes digitalify/cost_
 * `res_mlp`: a residual MLP;
 * `inception_tiny`: an inception-like CNN;
 * `tcn_har`: a TCN for activity recognition, residual blocks of causal convolutions with dilation 1, 2, 4 and 8;
-* `unet_tiny`: a two-level U-Net for segmentation, with concatenated skip connections and upsampling by a transposed convolution and by nearest resize.
+* `unet_tiny`: a two-level U-Net for segmentation, with concatenated skip connections and upsampling by a transposed convolution and by nearest resize;
+* `lstm_har`: activity recognition with a quantised LSTM of 32 hidden units over 128 time steps.
 
 `run_benchmark` plans every case for a device and the case's throughput target. It verifies each plan against QONNX, simulates it in GHDL and, optionally, synthesises it with Vivado through [`vivado_api`](vivado_api/README.md). The report shows measured and estimated resources side by side. It can be saved as JSON in `benchmarks/results/` and compared with an earlier run.
 
@@ -330,7 +343,7 @@ report                                                              # table in a
 pytest tests          # GHDL tests are skipped if GHDL is not found
 ```
 
-The suite covers the rounding arithmetic, the importer's error handling, the planner, the resource model, the FIFO sizing and the model of the handshakes against GHDL. A matrix of MLPs, CNNs and branching networks runs through both `verify` (reference vs QONNX) and `simulate` (VHDL vs reference), with pipelining and folding. The MLPs vary in precision, widths, signedness, bias, scales and rounding modes. The CNNs cover padding, stride, dilation, pooling, BatchNorm, depthwise, 1-D and causal convolutions, slices, lookup-table activations, flatten, upsampling (nearest resize, transposed convolutions of every shape), a vector reshaped back into an image, and image-shaped outputs.
+The suite covers the rounding arithmetic, the importer's error handling, the planner, the resource model, the FIFO sizing and the model of the handshakes against GHDL. A matrix of MLPs, CNNs and branching networks runs through both `verify` (reference vs QONNX) and `simulate` (VHDL vs reference), with pipelining and folding. The MLPs vary in precision, widths, signedness, bias, scales and rounding modes. The CNNs cover padding, stride, dilation, pooling, BatchNorm, depthwise, 1-D and causal convolutions, slices, lookup-table activations, flatten, upsampling (nearest resize, transposed convolutions of every shape), a vector reshaped back into an image, image-shaped outputs, and LSTMs (one layer, stacked, CIFG, a whole sequence as output, gates by tables or by thresholds; with PyTorch and Brevitas installed, also against Brevitas itself).
 
 The generated testbench streams several test tensors back to back while throttling `in_valid` and `out_ready` pseudo-randomly. It compares every output beat in order, checks that a stalled output holds its valid and data, and fails on a timeout. It reports the cycle count (`GHDLResult.cycles`, `first_output`) and the mean interval between the first beats of successive output tensors (`GHDLResult.interval`); with `simulate(..., backpressure=False)` the interval measures full throughput, image outputs included.
 

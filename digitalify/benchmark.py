@@ -17,7 +17,7 @@ and compares with an earlier run (``report.compare(previous)``).
 
 The suite covers MLPs, CNNs, 1-D convolutions, depthwise-separable blocks,
 autoencoders (dense and convolutional), residual and inception-like
-networks, temporal convolutional networks, a U-Net, lookup-table and
+networks, temporal convolutional networks, a U-Net, an LSTM, lookup-table and
 threshold activations, and low and mixed precision.
 """
 
@@ -203,6 +203,12 @@ SUITE: dict[str, BenchmarkCase] = {c.name: c for c in [
             dict(type="conv", out=8, kernel=3, pad=1),
             dict(type="conv", out=2, kernel=1, relu=False, bits=8)],
              weight_bits=4, act_bits=4, name="unet_tiny", seed=23), fps=20_000),
+    BenchmarkCase(
+        "lstm_har", "RNN", "activity recognition: 6 IMU channels x 128 steps, a Brevitas-style quantised "
+        "LSTM of 32 hidden units (8-bit, sigmoids at 1/255), last step, linear6",
+        _cnn((128, 6), [dict(type="lstm", hidden=32), dict(type="last"),
+                        dict(type="linear", out=6, relu=False, bits=8)],
+             weight_bits=8, act_bits=8, name="lstm_har", seed=24), fps=20_000),
 ]}
 
 
@@ -302,7 +308,7 @@ class BenchmarkReport:
             e = r.estimate
             par = sum(1 for k in r.plan.get("nodes", {}).values()
                       if k.get("estimate", {}).get("parallel"))
-            lin = sum(1 for k in r.plan.get("nodes", {}).values() if k.get("op") == "linear")
+            lin = sum(1 for k in r.plan.get("nodes", {}).values() if k.get("op") in ("linear", "lstm"))
             plan = (f"{par}/{lin} parallel" if lin else "-")
             mark = {True: "ok", False: "FAIL", None: "-"}
             fps = r.achieved_fps
@@ -425,7 +431,7 @@ def run_benchmark(cases=None, device="nexys_video", clock_mhz: float | None = No
             p = plan(model, device=dev, fps=case.fps, clock_mhz=clock)
             ir = from_qonnx(model, thresholds=p.thresholds_map())
             res.stages = len(ir.nodes)
-            res.weights = int(sum(n.attrs["weight"].size for n in ir.nodes if n.op_type == "linear"))
+            res.weights = int(sum(n.attrs["weight"].size for n in ir.nodes if n.op_type in ("linear", "lstm")))
             res.plan = p.to_dict()
             say(f"{name}: planned, {p.estimate['multipliers']:,} multipliers, "
                 f"{p.estimate['fps']:,.0f} inferences/s estimated")

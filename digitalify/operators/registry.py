@@ -12,6 +12,7 @@ To add a new stage:
 from digitalify.operators.activations import LUTOperator, ReLUOperator, RequantOperator
 from digitalify.operators.linear import LinearOperator
 from digitalify.operators.merge import AddOperator, ConcatOperator, FIFOOperator
+from digitalify.operators.recurrent import LSTMOperator
 from digitalify.operators.window import (
     CropOperator,
     FlattenOperator,
@@ -26,6 +27,7 @@ from digitalify.operators.window import (
 # op_type string → VHDLOperator subclass (not an instance)
 OPERATOR_REGISTRY: dict[str, type] = {
     "linear": LinearOperator,
+    "lstm": LSTMOperator,
     "relu": ReLUOperator,
     "lut": LUTOperator,
     "requant": RequantOperator,

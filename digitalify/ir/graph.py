@@ -55,6 +55,9 @@ class IRGraph:
     output_scale : np.ndarray
         Real value of one output LSB, one entry per output element in stream
         order.
+    input_layout, output_layout : str
+        ``"tc"`` for a sequence ``(T, C)`` whose ONNX order already is the
+        stream order (a recurrent layer's input or output); empty otherwise.
     """
 
     name: str = "network"
@@ -69,6 +72,8 @@ class IRGraph:
     input_scale: float = 1.0
     input_rounding: str = "ROUND"
     output_scale: np.ndarray = field(default_factory=lambda: np.ones(1))
+    input_layout: str = ""
+    output_layout: str = ""
 
     def add_node(self, node: IRNode) -> None:
         self.nodes.append(node)
@@ -152,24 +157,24 @@ class IRGraph:
 
     def _shapes(self, which: str):
         if which == "input":
-            return tuple(self.input_shape), tuple(self.input_stream)
-        return tuple(self.output_shape), tuple(self.output_stream)
+            return tuple(self.input_shape), tuple(self.input_stream), self.input_layout
+        return tuple(self.output_shape), tuple(self.output_stream), self.output_layout
 
     def onnx_to_stream(self, x: np.ndarray, which: str = "input") -> np.ndarray:
         """ONNX-layout tensors ``(n, *shape)`` → stream order ``(n, H·W·C)``."""
-        shape, stream = self._shapes(which)
+        shape, stream, layout = self._shapes(which)
         x = np.asarray(x)
         n = x.shape[0]
-        if self._spatial(shape, stream):
+        if layout != "tc" and self._spatial(shape, stream):
             x = np.moveaxis(x.reshape(n, *shape), 1, -1)
         return x.reshape(n, -1)
 
     def stream_to_onnx(self, x: np.ndarray, which: str = "input") -> np.ndarray:
         """Stream order ``(n, H·W·C)`` → ONNX layout ``(n, *shape)``."""
-        shape, stream = self._shapes(which)
+        shape, stream, layout = self._shapes(which)
         x = np.asarray(x)
         n = x.shape[0]
-        if self._spatial(shape, stream):
+        if layout != "tc" and self._spatial(shape, stream):
             return np.moveaxis(x.reshape(n, *shape[1:], shape[0]), -1, 1)
         return x.reshape(n, *shape)
 

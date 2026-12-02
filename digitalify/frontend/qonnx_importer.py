@@ -22,6 +22,9 @@ stage stops where a tensor feeds several nodes (a branch):
     GlobalAveragePool → global_pool                 (scale / H·W)
     Pad (constant 0)  → pad
     Slice of the spatial axes, step 1 → crop
+    QuantLSTMCell (Brevitas QuantLSTM)            → lstm (sequence (T, C) in,
+                                                    hidden states out)
+    Gather of one time step of a sequence         → crop
     Flatten / Reshape of an image → flatten (+ weight column permutation)
     Relu                                            → relu
     [Relu] Quant                                    → requant
@@ -68,6 +71,7 @@ from __future__ import annotations
 import copy
 import math
 import os
+import warnings
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from math import prod
@@ -82,7 +86,8 @@ from digitalify.ir.dag import insert_fifos
 from digitalify.ir.graph import IRGraph
 from digitalify.ir.node import IRNode
 from digitalify.ir.types import IntType
-from digitalify.quant import normalize_rounding, quant_thresholds, requant_multiplier, to_fraction
+from digitalify.quant import (normalize_rounding, quant_thresholds, requant_multiplier, round_fraction,
+                              shift_round, to_fraction)
 
 # Ops that only change the logical shape of a tensor.
 _PASSTHROUGH_OPS = {"Flatten", "Reshape", "Identity", "Squeeze", "Unsqueeze"}
@@ -90,6 +95,9 @@ _PASSTHROUGH_OPS = {"Flatten", "Reshape", "Identity", "Squeeze", "Unsqueeze"}
 # Ops that consume an image stream.
 _SPATIAL_OPS = {"Conv", "ConvTranspose", "MaxPool", "AveragePool", "GlobalAveragePool", "GlobalMaxPool",
                 "Pad", "Resize", "Upsample"}
+
+# Recurrent layers: their input is a sequence (T, C).
+_RECURRENT_OPS = {"QuantLSTMCell"}
 
 # Unary elementwise ops (optionally with constant operands) a LUT can absorb.
 _ELEMENTWISE_OPS = {
@@ -154,6 +162,8 @@ def load_qonnx(model):
             f"(got {len(mw.graph.input)} inputs, {len(mw.graph.output)} outputs)."
         )
 
+    from digitalify.frontend.lstm_cell import register
+    register()                     # Brevitas' QuantLSTMCell, which qonnx cannot run by itself
     in_shape = mw.get_tensor_shape(mw.graph.input[0].name)
     needs_batch_fix = not in_shape or in_shape[0] != 1
     return cleanup_model(mw, override_inpsize=1 if needs_batch_fix else None)
@@ -303,6 +313,7 @@ class _Tensor:
     scale: np.ndarray               # float64, one entry per stream channel
     src: str                        # producing IR node name, or "__input__"
     perm: np.ndarray | None = None  # flat tensors: stream element i = ONNX element perm[i]
+    layout: str = ""                # "tc": a sequence (T, C), streamed as (1, T, C) in ONNX order
 
     @property
     def channels(self) -> int:
@@ -370,6 +381,7 @@ class _Builder:
         self.max_mult_bits = max_mult_bits
         self.max_bias_frac_bits = max_bias_frac_bits
         self.counters: dict[str, int] = {}
+        self.extra: dict[str, _Tensor] = {}       # further outputs of the last node (an LSTM's last state)
 
     # ---- helpers ------------------------------------------------------
 
@@ -633,6 +645,260 @@ class _Builder:
         out = (x.stream[0] * sh, x.stream[1] * sw, x.channels)
         src = self.add("upsample", x, out, x.dtype, {"scale": (sh, sw), "mode": "nearest"}, node.name)
         return replace(y, stream=out, src=src)
+
+    # ---- recurrent layers ---------------------------------------------------------
+
+    def lstm(self, node, x: _Tensor) -> _Tensor:
+        """Brevitas' ``QuantLSTMCell`` (one layer, one direction) → ``lstm``.
+
+        Every gate is a monotone function of its integer accumulator
+        ``S = Σ w·[x, h]``: ``act(Q_acc(u·S + b))`` quantised again, so it is
+        computed exactly by thresholds on ``S``: those of the accumulator
+        quantiser, kept where the activation table steps up.  The cell update
+        multiplies codes and requantises the products (factors checked
+        exhaustively over the reachable products); ``tanh(c)`` is a table
+        over the cell-state codes."""
+        from digitalify.frontend.lstm_cell import ACTIVATION, GATES, _attr as lattr, quant_specs
+
+        mw, op = self.mw, "QuantLSTMCell"
+        if x.layout != "tc":
+            raise UnsupportedOperatorError(op, node.name, "Expected a sequence (time, channels) input.")
+        if not int(lattr(node, "batch_first", 1)):
+            raise UnsupportedOperatorError(op, node.name, "Only batch_first=True is supported.")
+        if int(lattr(node, "reverse_input", 0)):
+            raise UnsupportedOperatorError(op, node.name, "Reverse (bidirectional) layers are not supported: "
+                                           "they need the whole sequence before the first step.")
+        cifg = bool(int(lattr(node, "cifg", 0)))
+
+        def value_of(t):
+            return None if not t else _constant(mw, t)[0]
+
+        for t in node.input[1:3]:
+            if t and (value_of(t) is None or np.any(_dequantized(*_constant(mw, t)) != 0)):
+                raise UnsupportedOperatorError(op, node.name, "The initial hidden and cell states must be 0.")
+        q = quant_specs(node, value_of)
+        if len(node.output) > 2 and node.output[2] and mw.find_consumers(node.output[2]):
+            raise UnsupportedOperatorError(op, node.name, "The last cell state output is not supported.")
+
+        s_x = to_fraction(x.uniform_scale(f"Node '{node.name}'"))
+        _, t_len, c_in = x.stream
+        out_q = q["output"]
+        h_lo, h_hi = out_q.qmin, out_q.qmax
+        gates = [g for g in GATES if not (cifg and g == "forget")]
+        act_of = {"input": "input_sigmoid", "forget": "forget_sigmoid", "cell": "cell_tanh",
+                  "output": "output_sigmoid"}
+
+        rows, thr_rows, bases, s_bounds, w_rows = [], [], [], [], []
+        hidden = None
+        for g in gates:
+            k = GATES.index(g)
+            wi_f, wi_q = _constant(mw, node.input[3 + k])
+            wh_f, wh_q = _constant(mw, node.input[7 + k])
+            if wi_f is None or wh_f is None:
+                raise UnsupportedOperatorError(op, node.name, "The weights must be constant.")
+            qwi, swi = _integer_operand(np.asarray(wi_f), wi_q, "Weights", node.name)
+            qwh, swh = _integer_operand(np.asarray(wh_f), wh_q, "Weights", node.name)
+            hidden = qwh.shape[0]
+            if qwi.shape != (hidden, c_in) or qwh.shape != (hidden, hidden):
+                raise QONNXImportError(f"Node '{node.name}': weight shapes {qwi.shape}, {qwh.shape} do not "
+                                       f"match {c_in} inputs and the hidden size.")
+            bf, bq = _constant(mw, node.input[11 + k]) if node.input[11 + k] else (None, None)
+            bias = _dequantized(bf, bq).reshape(-1) if bf is not None else np.zeros(hidden)
+            acc_q, act_q = q[f"{g}_acc"], q[act_of[g]]
+            codes = np.arange(acc_q.qmin, acc_q.qmax + 1)
+            table = act_q.codes(ACTIVATION[g](codes.astype(np.float32) * np.float32(acc_q.scale)))
+            for j in range(hidden):
+                # common unit of the x and h columns of this row
+                a = s_x * to_fraction(swi.reshape(hidden, -1)[j, 0])
+                b = to_fraction(out_q.scale) * to_fraction(swh.reshape(hidden, -1)[j, 0])
+                if np.any(swi.reshape(hidden, -1)[j] != swi.reshape(hidden, -1)[j, 0]):
+                    raise QONNXImportError(f"Node '{node.name}': weight scales must be per output channel.")
+                den = math.lcm(a.denominator, b.denominator)
+                na, nb = a.numerator * (den // a.denominator), b.numerator * (den // b.denominator)
+                gcd = math.gcd(na, nb)
+                ka, kb = na // gcd, nb // gcd
+                if max(ka, kb).bit_length() > MAX_ALIGN_BITS:
+                    raise QONNXImportError(f"Node '{node.name}': the input and hidden-state scales have no "
+                                           "small common unit.")
+                unit = Fraction(gcd, den)
+                w = np.concatenate([qwi[j] * ka, qwh[j] * kb]).astype(np.int64)
+                lo_z = np.concatenate([np.full(c_in, x.lo), np.full(hidden, h_lo)])
+                hi_z = np.concatenate([np.full(c_in, x.hi), np.full(hidden, h_hi)])
+                s_lo = int(np.minimum(w * lo_z, w * hi_z).sum())
+                s_hi = int(np.maximum(w * lo_z, w * hi_z).sum())
+                t_acc = quant_thresholds(unit, Fraction(float(bias[j])), to_fraction(acc_q.scale),
+                                         normalize_rounding(acc_q.rounding), acc_q.qmin, acc_q.qmax)
+                # gate code >= m once the accumulator code reaches the first code whose table value is >= m
+                thr, base = [], int(table[0])
+                for m in range(int(table[0]) + 1, int(table[-1]) + 1):
+                    first = int(np.argmax(table >= m))          # index into codes; > 0 here
+                    thr.append(t_acc[first - 1])
+                base += sum(1 for v in thr if v <= s_lo)
+                thr_rows.append([v for v in thr if s_lo < v <= s_hi])
+                bases.append(base)
+                s_bounds.append((s_lo, s_hi))
+                w_rows.append(w)
+                rows.append({"unit": unit, "bias": Fraction(float(bias[j])), "acc": acc_q, "t_acc": t_acc,
+                             "table": table, "s": (s_lo, s_hi)})
+        if max(max(abs(lo), abs(hi)) for lo, hi in s_bounds) >= 1 << 24:
+            warnings.warn(f"QuantLSTMCell '{node.name}': the gate sums need more than the 24 bits of a float32 "
+                          "mantissa (the input and the hidden state have very different scales); the float32 "
+                          "model may round them, so its results may differ from the exact hardware.",
+                          stacklevel=2)
+        n_thr = max(1, max(len(r) for r in thr_rows))
+        thresholds = np.array([r + [s_bounds[i][1] + 1] * (n_thr - len(r)) for i, r in enumerate(thr_rows)],
+                              dtype=np.int64)
+        weight = np.array(w_rows, dtype=np.int64)
+        s_min = min(min(b[0] for b in s_bounds), int(thresholds.min()))
+        s_max = max(max(b[1] for b in s_bounds), int(thresholds.max()))
+        w_dtype = IntType.for_range(min(int(weight.min()), 0), max(int(weight.max()), 0), signed=True)
+        g_lo = min(q[act_of[g]].qmin for g in gates)
+        g_hi = max(q[act_of[g]].qmax for g in gates)
+
+        # ---- cell update ------------------------------------------------------------
+        cs = q["cell_state"]
+        i_q, g_q, o_q = q["input_sigmoid"], q["cell_tanh"], q["output_sigmoid"]
+        if cifg:
+            q_one = int(i_q.codes(np.ones(1, dtype=np.float32))[0])
+            f_q, f_lo, f_hi = i_q, q_one - i_q.qmax, q_one - i_q.qmin
+        else:
+            q_one = 0
+            f_q = q["forget_sigmoid"]
+            f_lo, f_hi = f_q.qmin, f_q.qmax
+        ht = q["hidden_state_tanh"]
+
+        def product_requant(what, a_rng, b_rng, ratio, spec):
+            p = [a * b for a in a_rng for b in b_rng]
+            p_lo, p_hi = min(p), max(p)
+            mode = normalize_rounding(spec.rounding)
+            # products within 2^-20 of a rounding boundary: float32 decides those by its own rounding
+            num, den = ratio.numerator, ratio.denominator
+            near = [v for v in range(p_lo, p_hi + 1) if v and abs((2 * v * num) % (2 * den) - den) * (1 << 20) < 2 * den]
+            if near:
+                warnings.warn(f"QuantLSTMCell '{node.name}': {len(near)} products of the {what} step lie within "
+                              f"2^-20 of half an LSB (e.g. {near[0]}); the float32 model (Brevitas, QONNX) "
+                              "rounds them by its own arithmetic, so its results may differ from the exact "
+                              "hardware there, and the recurrence carries the difference on.  Give the cell "
+                              "state the same scale as the tanh outputs to avoid it.", stacklevel=2)
+            # the narrowest factor that rounds every reachable product as the exact ratio does:
+            # both are monotone in the product, so they agree where their thresholds agree
+            want = _clamped(quant_thresholds(ratio, Fraction(0), Fraction(1), mode, spec.qmin, spec.qmax),
+                            p_lo, p_hi)
+            for bits in range(2, 49):
+                m, n, _ = requant_multiplier(ratio, bits)
+                got = quant_thresholds(Fraction(m, 1 << n), Fraction(0), Fraction(1), mode, spec.qmin, spec.qmax)
+                if _clamped(got, p_lo, p_hi) == want:
+                    return {"multiplier": int(m), "shift": int(n), "rounding": mode,
+                            "clip_min": spec.qmin, "clip_max": spec.qmax}
+            raise QONNXImportError(f"Node '{node.name}': the {what} product cannot be requantised exactly "
+                                   "with a fixed-point factor.")
+
+        s_c = to_fraction(cs.scale)
+        rq_fc = product_requant("forget x cell", (f_lo, f_hi), (cs.qmin, cs.qmax),
+                                to_fraction(f_q.scale) * s_c / s_c, cs)
+        rq_ig = product_requant("input x cell gate", (i_q.qmin, i_q.qmax), (g_q.qmin, g_q.qmax),
+                                to_fraction(i_q.scale) * to_fraction(g_q.scale) / s_c, cs)
+        rq_h = product_requant("output x tanh(cell)", (o_q.qmin, o_q.qmax), (ht.qmin, ht.qmax),
+                               to_fraction(o_q.scale) * to_fraction(ht.scale) / to_fraction(out_q.scale), out_q)
+        c_codes = np.arange(cs.qmin, cs.qmax + 1)
+        tanh_table = ht.codes(ACTIVATION["cell"](c_codes.astype(np.float32) * np.float32(cs.scale)))
+
+        out_dtype = IntType.for_range(out_q.qmin, out_q.qmax)
+        attrs = {
+            "hidden": hidden, "gates": gates, "cifg": cifg, "q_one": q_one,
+            "weight": weight, "weight_dtype": w_dtype,
+            "sum_dtype": IntType.for_range(s_min, s_max, signed=True),
+            "gate_mode": "thresholds",
+            "thresholds": thresholds, "threshold_base": np.array(bases, dtype=np.int64),
+            "gate_dtype": IntType.for_range(g_lo, g_hi),
+            "cell_dtype": IntType.for_range(cs.qmin, cs.qmax),
+            "tanh_dtype": IntType.for_range(ht.qmin, ht.qmax),
+            "rq_fc": rq_fc, "rq_ig": rq_ig, "rq_h": rq_h,
+            "tanh_table": tanh_table.astype(np.int64), "cell_lo": cs.qmin,
+        }
+        requant = self._lstm_requant(rows, weight, hidden, gates)
+        if requant is not None:
+            attrs.update(requant)
+            attrs["gate_mode"] = "requant"
+            del attrs["thresholds"], attrs["threshold_base"]
+        out_stream = (1, t_len, hidden)
+        src = self.add("lstm", x, out_stream, out_dtype, attrs, node.name)
+        y = _Tensor(node.output[0], self.shape_of(node.output[0]), out_stream, True, out_dtype,
+                    out_q.qmin, out_q.qmax, np.full(hidden, float(np.float32(out_q.scale))), src, layout="tc")
+        if len(node.output) > 1 and node.output[1] and mw.find_consumers(node.output[1]):
+            # the last hidden state: the last step of the sequence
+            src_h = self.add("crop", y, (1, 1, hidden), out_dtype, {"begin": (0, t_len - 1)}, node.name)
+            self.extra[node.output[1]] = replace(y, name=node.output[1], onnx_shape=self.shape_of(node.output[1]),
+                                                 stream=(1, 1, hidden), spatial=False, src=src_h, layout="")
+        return y
+
+    def _lstm_requant(self, rows, weight, hidden, gates):
+        """The cheaper form of the gates: the accumulator requantised to its
+        code (a fixed-point factor per row, as in a ``linear`` stage), then a
+        table per gate.  Used only when it is exact: the code is a monotone
+        function of ``S`` both ways, so they agree on every reachable ``S``
+        exactly when their thresholds agree there.  None otherwise."""
+        acc = rows[0]["acc"]
+        if any((r["acc"].qmin, r["acc"].qmax, r["acc"].rounding) != (acc.qmin, acc.qmax, acc.rounding)
+               for r in rows):
+            return None
+        mode = normalize_rounding(acc.rounding)
+        frac = 0
+        for r in rows:
+            v = r["bias"] / r["unit"]
+            f = 0
+            while f < self.max_bias_frac_bits and (v * (1 << f)).denominator != 1:
+                f += 1
+            frac = max(frac, f)
+        mults, shifts, biases = [], [], []
+        start = 2
+        for r in rows:
+            s_lo, s_hi = r["s"]
+            want = _clamped(r["t_acc"], s_lo, s_hi)
+            b_int = round(r["bias"] / r["unit"] * (1 << frac))
+            ratio = r["unit"] / (to_fraction(acc.scale) * (1 << frac))
+            # the narrowest exact factor (rows of a gate need similar widths: start near the last one)
+            for bits in list(range(max(2, start - 4), 49)) + list(range(2, max(2, start - 4))):
+                m, n, _ = requant_multiplier(ratio, bits)
+                got = quant_thresholds(Fraction(m << frac, 1 << n), Fraction(b_int * m, 1 << n), Fraction(1),
+                                       mode, acc.qmin, acc.qmax)
+                if _clamped(got, s_lo, s_hi) == want:
+                    start = bits
+                    break
+            else:
+                return None
+            mults.append(m)
+            shifts.append(n)
+            biases.append(b_int)
+        bias = np.array(biases, dtype=np.int64)
+        s_lo = np.array([r["s"][0] for r in rows], dtype=np.int64)
+        s_hi = np.array([r["s"][1] for r in rows], dtype=np.int64)
+        a_lo, a_hi = int(((s_lo << frac) + bias).min()), int(((s_hi << frac) + bias).max())
+        tables = np.array([rows[k * hidden]["table"] for k in range(len(gates))], dtype=np.int64)
+        return {
+            "requant": {"multiplier": np.array(mults, dtype=np.int64), "shift": np.array(shifts, dtype=np.int64),
+                        "rounding": mode, "clip_min": acc.qmin, "clip_max": acc.qmax, "exact": True},
+            "bias": bias, "bias_frac_bits": frac,
+            "acc_dtype": IntType.for_range(min(a_lo, 0), max(a_hi, 0), signed=True),
+            "code_dtype": IntType.for_range(acc.qmin, acc.qmax), "acc_lo": acc.qmin, "gate_tables": tables,
+        }
+
+    def gather(self, node, x: _Tensor) -> _Tensor:
+        """Gather of one time step of a sequence (e.g. the last one) → ``crop``."""
+        if x.layout != "tc":
+            raise UnsupportedOperatorError("Gather", node.name, "Only gathering a time step of a sequence "
+                                           "is supported.")
+        axis = int(_attr(node, "axis", 0))
+        axis = axis + 3 if axis < 0 else axis
+        idx = self.mw.get_initializer(node.input[1])
+        if axis != 1 or idx is None or np.size(idx) != 1:
+            raise UnsupportedOperatorError("Gather", node.name, "Only one constant index on the time axis "
+                                           "is supported.")
+        _, t_len, c = x.stream
+        t = int(np.asarray(idx).reshape(-1)[0]) % t_len
+        src = self.add("crop", x, (1, 1, c), x.dtype, {"begin": (0, t)}, node.name)
+        return replace(x, name=node.output[0], onnx_shape=self.shape_of(node.output[0]), stream=(1, 1, c),
+                       spatial=False, src=src, layout="")
 
     def _linear_tail(self, node, x: _Tensor, q_w, s_w_out, bias_f, out_hw, cur: str,
                      rep: int = 1) -> _Tensor:
@@ -1178,6 +1444,10 @@ class _Builder:
         if ops in (["Quant"], ["Relu", "Quant"]):
             relu = ops[0] == "Relu"
             ratios = [to_fraction(x.scale[i]) / to_fraction(s_y[i]) for i in range(c)]
+            if (not relu and all(r == 1 for r in ratios) and qp.qmin <= x.lo and x.hi <= qp.qmax
+                    and qp.dtype.bits >= x.dtype.bits):
+                # the same scale and a range that holds every input value: nothing changes
+                return replace(x, name=cur, onnx_shape=self.shape_of(cur))
             attrs = self._requant_params(qp, ratios)
             attrs["relu"] = relu
             src = self.add("requant", x, x.stream, qp.dtype, attrs, chain[-1].name)
@@ -1203,6 +1473,8 @@ class _Builder:
     def _onnx_channels(x: _Tensor) -> int:
         """Size of the axis per-channel constants refer to: C of an image,
         every element of a vector."""
+        if x.layout == "tc":
+            return int(x.onnx_shape[-1])
         return int(x.onnx_shape[0]) if x.spatial else int(prod(x.onnx_shape))
 
     @staticmethod
@@ -1287,6 +1559,25 @@ def _feeds_spatial(mw, tensor: str) -> bool:
     return False
 
 
+def _clamped(thresholds, lo: int, hi: int) -> list[int]:
+    """Thresholds as seen by integers in ``[lo, hi]``."""
+    return [min(max(int(v), lo), hi + 1) for v in thresholds]
+
+
+def _feeds_recurrent(mw, tensor: str) -> bool:
+    """True if *tensor* reaches a recurrent layer through elementwise ops."""
+    todo, seen = [tensor], set()
+    while todo:
+        t = todo.pop()
+        for n in mw.find_consumers(t) or []:
+            if n.op_type in _RECURRENT_OPS:
+                return True
+            if n.op_type in _ELEMENTWISE_OPS and n.name not in seen:
+                seen.add(n.name)
+                todo.extend(n.output[:1])
+    return False
+
+
 def _nearest_index(n: int, factor: int, ctm: str, nearest_mode: str):
     """Input index of every output position of a nearest-neighbour Resize
     by *factor* along an axis of *n* pixels (ONNX formulas); None for an
@@ -1324,6 +1615,10 @@ def _network_input(mw) -> _Tensor:
     first = _single_consumer(mw, in_name)
 
     def make(name, dtype, lo, hi, scale):
+        if len(shape) == 2 and _feeds_recurrent(mw, name):          # a sequence (T, C)
+            stream = (1, int(shape[0]), int(shape[1]))
+            return _Tensor(name, shape, stream, True, dtype, lo, hi,
+                           np.full(stream[2], scale, dtype=np.float64), "__input__", layout="tc")
         spatial = len(shape) in (2, 3) and _feeds_spatial(mw, name)
         if spatial:
             h, w = _hw(shape[1:])
@@ -1420,6 +1715,7 @@ def from_qonnx(
         input_range=(x.lo, x.hi),
         input_scale=float(x.scale[0]),
         input_rounding=_input_rounding(mw),
+        input_layout=x.layout,
     )
     b = _Builder(mw, ir, max_mult_bits, max_bias_frac_bits, thresholds)
 
@@ -1459,6 +1755,10 @@ def from_qonnx(
             y = b.conv_transpose(node, xs[0])
         elif op in ("Resize", "Upsample"):
             y = b.resize(node, xs[0])
+        elif op == "QuantLSTMCell":
+            y = b.lstm(node, xs[0])
+        elif op == "Gather":
+            y = b.gather(node, xs[0])
         elif op in ("MaxPool", "AveragePool"):
             y = b.pool(node, xs[0])
         elif op in ("GlobalAveragePool", "GlobalMaxPool"):
@@ -1483,6 +1783,8 @@ def from_qonnx(
             done.add(nxt.name)
             t = nxt.output[0]
         avail[y.name] = y
+        avail.update(b.extra)
+        b.extra = {}
 
     if out_name not in avail:
         raise QONNXImportError(f"The graph output '{out_name}' is not produced by the mapped stages.")
@@ -1496,6 +1798,7 @@ def from_qonnx(
 
     ir.output_shape = x.onnx_shape
     ir.output_stream = x.stream
+    ir.output_layout = x.layout
     ir.output_dtype = x.dtype
     ir.output_scale = np.tile(np.asarray(x.scale, dtype=np.float64), x.pixels)
     insert_fifos(ir)

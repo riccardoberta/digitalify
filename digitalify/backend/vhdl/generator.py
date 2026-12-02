@@ -74,7 +74,7 @@ class VHDLGenerator:
         if self.plan is not None:
             self.plan.check(ir)
         for what, knob in (("folding", self.folding), ("memory", self.memory)):
-            unknown = set(knob) - {n.name for n in ir.nodes if n.op_type == "linear"}
+            unknown = set(knob) - {n.name for n in ir.nodes if n.op_type in ("linear", "lstm")}
             if unknown:
                 raise ValueError(f"{what} names {sorted(unknown)}, which are not linear stages of "
                                  f"'{ir.name}' ({[n.name for n in ir.nodes if n.op_type == 'linear']}).")

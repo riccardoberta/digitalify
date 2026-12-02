@@ -55,9 +55,12 @@ from digitalify.operators.base import normalize_pipeline
 PLAN_VERSION = 1
 
 #: Knobs per stage type, and the pipeline stages each type accepts.
-KNOBS = {"linear": ("fold", "pipeline", "thresholds", "memory"), "pool": ("pipeline",), "fifo": ("depth",)}
+KNOBS = {"linear": ("fold", "pipeline", "thresholds", "memory"), "lstm": ("fold",), "pool": ("pipeline",),
+         "fifo": ("depth",)}
+#: Stages with a weight matrix folded as (PE, SIMD).
+FOLDABLE = ("linear", "lstm")
 MEMORIES = ("lut", "bram")
-STAGES_OF = {"linear": ("products", "tree", "acc", "mult", "round"), "pool": ("pool",), "fifo": ()}
+STAGES_OF = {"linear": ("products", "tree", "acc", "mult", "round"), "lstm": (), "pool": ("pool",), "fifo": ()}
 
 #: Beats added to every suggested FIFO depth that is not 0 (cycle-level
 #: effects the beat models leave out).
@@ -170,11 +173,11 @@ class Plan:
                  "pipeline")]
         for name, k in self.nodes.items():
             est = k.get("estimate", {})
-            if k["op"] == "linear":
+            if k["op"] in FOLDABLE:
                 pe, simd = k["fold"]
                 fold = "parallel" if est.get("parallel") else f"{pe} x {simd}"
                 fold += ", BRAM" if not est.get("parallel") and k.get("memory") == "bram" else ""
-                fold += ", thresholds" if k["thresholds"] else ""
+                fold += ", thresholds" if k.get("thresholds") else ""
             elif k["op"] == "fifo":
                 fold = f"depth {k['depth']}"
             else:
@@ -338,6 +341,8 @@ def make_plan(model, device=None, fps: float | None = None, clock_mhz: float | N
             knobs["pipeline"] = _linear_pipeline(node, dev)
             knobs["thresholds"] = node.attrs.get("thresholds") is not None
             knobs["memory"] = "lut"                             # chosen after folding
+        elif node.op_type == "lstm":
+            knobs["fold"] = [int(d) for d in node.attrs["weight"].shape]
         elif node.op_type == "fifo":
             knobs["depth"] = int(node.attrs.get("lag", 0))      # sized after folding
         else:
@@ -423,7 +428,7 @@ def _validate_knobs(name: str, node, knobs: dict) -> None:
     if wrong:
         raise ValueError(f"Stage '{name}' ({op}) cannot use pipeline stage(s) {wrong}; "
                          f"valid: {list(STAGES_OF[op])}.")
-    if op == "linear":
+    if op in FOLDABLE:
         if knobs.get("memory", "lut") not in MEMORIES:
             raise ValueError(f"Stage '{name}': memory must be one of {list(MEMORIES)}, "
                              f"got {knobs.get('memory')!r}.")
@@ -435,7 +440,7 @@ def _validate_knobs(name: str, node, knobs: dict) -> None:
         if pe < 1 or out_f % pe or simd < 1 or in_f % simd:
             raise ValueError(f"Stage '{name}': fold (PE={pe}, SIMD={simd}) must divide "
                              f"(out_features={out_f}, in_features={in_f}).")
-        if knobs.get("thresholds") not in (True, False):
+        if op == "linear" and knobs.get("thresholds") not in (True, False):
             raise ValueError(f"Stage '{name}': thresholds must be true or false, "
                              f"got {knobs.get('thresholds')!r}.")
 
@@ -446,8 +451,12 @@ def _divisors(n: int) -> list[int]:
 
 def _stage_clocks(node, fold=None) -> int:
     """Steady-state clocks per inference of one stage: one beat per clock,
-    ``(out/PE)·(in/SIMD)`` clocks per beat for a folded linear stage."""
+    ``(out/PE)·(in/SIMD)`` clocks per beat for a folded linear stage, one
+    time step per loop through the gate unit for an LSTM."""
     beats = max(node.in_pixels, node.out_pixels)
+    if node.op_type == "lstm":
+        from digitalify.operators.recurrent import LSTMOperator
+        return int(beats * LSTMOperator(None, tuple(fold) if fold is not None else None).step_clocks(node))
     if node.op_type == "linear" and fold is not None:
         out_f, in_f = node.attrs["weight"].shape
         beats *= (out_f // fold[0]) * (in_f // fold[1])
@@ -480,15 +489,14 @@ def _fold_to(ir: IRGraph, plan: Plan, fixed_fold: set, budget: int | None) -> No
     """Fold every free linear stage to the fewest multipliers that take at
     most *budget* clocks per inference (``None``: fully parallel)."""
     for node in ir.nodes:
-        if node.op_type != "linear" or node.name in fixed_fold:
+        if node.op_type not in FOLDABLE or node.name in fixed_fold:
             continue
         out_f, in_f = (int(d) for d in node.attrs["weight"].shape)
         best = (out_f, in_f)
         if budget is not None:
-            per_beat = budget // max(node.in_pixels, node.out_pixels)
             for pe in _divisors(out_f):
                 for simd in _divisors(in_f):
-                    if (out_f // pe) * (in_f // simd) > per_beat:
+                    if _stage_clocks(node, (pe, simd)) > budget:
                         continue
                     # fewest multipliers; then fewer PEs (one requantiser per PE)
                     if (pe * simd, pe) < (best[0] * best[1], best[0]):
@@ -515,11 +523,9 @@ def _fold_for_resources(ir: IRGraph, plan: Plan, fixed_fold: set, caps: dict,
     current = max(_stage_clocks(n, plan.fold_of(n.name)) for n in ir.nodes)
     cands = {floor}
     for node in ir.nodes:
-        if node.op_type == "linear" and node.name not in fixed_fold:
+        if node.op_type in FOLDABLE and node.name not in fixed_fold:
             out_f, in_f = (int(d) for d in node.attrs["weight"].shape)
-            beats = max(node.in_pixels, node.out_pixels)
-            cands |= {beats * (out_f // pe) * (in_f // simd)
-                      for pe in _divisors(out_f) for simd in _divisors(in_f)}
+            cands |= {_stage_clocks(node, (pe, simd)) for pe in _divisors(out_f) for simd in _divisors(in_f)}
     cands = sorted(c for c in cands if c > current and c >= floor)
     lo, hi, found = 0, len(cands) - 1, None
     while lo <= hi:
@@ -604,7 +610,7 @@ def suggest_fifo_depths(ir: IRGraph, handler_of) -> dict:
     per_beat = max(1.0, clocks / ir.in_pixels)
     depths = fifo_depths(ir, lambda n: handler_of(n).node_latency(n) + 1, per_beat)
     service = {n.name: _stage_clocks(n, handler_of(n).folding) / max(n.in_pixels, n.out_pixels)
-               for n in ir.nodes if n.op_type == "linear"}
+               for n in ir.nodes if n.op_type in FOLDABLE}
     sched = schedule(ir, service, float(clocks))
     depths.update(smoothing_depths(ir, service, float(clocks), sched[0]))
     for name, d in scheduled_depths(ir, service, float(clocks), sched).items():
@@ -726,7 +732,7 @@ def _estimate(ir: IRGraph, plan: Plan) -> None:
             worst = (node.name, clocks)
         if node.name in plan.nodes:
             est = {"clocks_per_inference": clocks, "latency": lat}
-            if node.op_type == "linear":
+            if node.op_type in FOLDABLE:
                 out_f, in_f = (int(d) for d in node.attrs["weight"].shape)
                 est["multipliers"] = fold[0] * fold[1]
                 est["parallel"] = tuple(fold) == (out_f, in_f)

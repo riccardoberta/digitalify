@@ -2,16 +2,18 @@
 benchmarks/calibration/xc7a200t.json, replacing samples of the same run; the
 other samples are kept as they are.
 
-    python benchmarks/calibration/collect_runs.py unet     # UPSAMPLING_RUNS (tcn: TCN_RUNS, bram: BRAM_RUNS)
+    python benchmarks/calibration/collect_runs.py rnn      # RNN_RUNS (unet: UPSAMPLING_RUNS, tcn: TCN_RUNS,
+                                                           # bram: BRAM_RUNS)
 """
 
 import sys
 
-from digitalify.calibration import BRAM_RUNS, TCN_RUNS, UPSAMPLING_RUNS, _save, collect, load
+from digitalify.calibration import BRAM_RUNS, RNN_RUNS, TCN_RUNS, UPSAMPLING_RUNS, _save, collect, load
 from digitalify.device import get_device
 from digitalify.synthesis import VivadoService
 
-RUNS = {"bram": BRAM_RUNS, "tcn": TCN_RUNS, "unet": UPSAMPLING_RUNS}[sys.argv[1] if len(sys.argv) > 1 else "unet"]
+RUNS = {"bram": BRAM_RUNS, "tcn": TCN_RUNS, "unet": UPSAMPLING_RUNS,
+        "rnn": RNN_RUNS}[sys.argv[1] if len(sys.argv) > 1 else "rnn"]
 MAIN = "benchmarks/calibration/xc7a200t.json"
 NEW = "benchmarks/calibration/xc7a200t_new.json"      # temporary, merged below
 

@@ -269,7 +269,7 @@ def _peak_period(by_name: dict, name: str, service: dict[str, float]) -> float:
     if name not in by_name:
         return 1.0
     node = by_name[name]
-    if node.op_type == "linear":
+    if node.op_type in ("linear", "lstm"):
         return float(service.get(name, 1))
     p = max([_peak_period(by_name, s, service) for s in node.input_names] + [1.0])
     if node.out_pixels > node.in_pixels:     # upsample, unflatten: several beats per input beat
@@ -386,7 +386,7 @@ def schedule(ir: IRGraph, service: dict[str, float], period: float, frames: int 
         srcs = [emit[s] for s in node.input_names]
         e = np.empty(len(need))
         prev = -np.inf
-        if node.op_type == "linear":
+        if node.op_type in ("linear", "lstm"):
             c = float(service.get(node.name, 1))
             avail = srcs[0][need]
             start = np.empty(len(need))
